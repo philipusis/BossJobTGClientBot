@@ -19,7 +19,8 @@ CREATE TABLE public.admins (
     telegram_user_id bigint NOT NULL UNIQUE CHECK (telegram_user_id > 0),
     name text NOT NULL,
     active boolean NOT NULL DEFAULT true,
-    notify_new_requests boolean NOT NULL DEFAULT false
+    notify_new_requests boolean NOT NULL DEFAULT false,
+    notify_executor_registrations boolean NOT NULL DEFAULT false
 );
 
 CREATE TABLE public.executors (

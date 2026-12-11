@@ -29,6 +29,9 @@ BEGIN
     IF (SELECT notify_new_requests FROM public.admins WHERE id = admin_id) IS DISTINCT FROM false THEN
         RAISE EXCEPTION 'New administrator must start unsubscribed';
     END IF;
+    IF (SELECT notify_executor_registrations FROM public.admins WHERE id = admin_id) IS DISTINCT FROM false THEN
+        RAISE EXCEPTION 'Executor registration subscription must default to false';
+    END IF;
     INSERT INTO public.executors (id, telegram_user_id, name) OVERRIDING SYSTEM VALUE
         VALUES (executor_id, 900000001, 'Schema verification');
     IF (SELECT active FROM public.executors WHERE id = executor_id) THEN

@@ -363,13 +363,14 @@ test('session lock excludes second receiver and becomes available on close', asy
   first.close(); const next = await acquireLeadership(f.db, botId, () => {}); next.close();
 });
 test('ready SQL network calls: ready 2, empty/migration 7; no artificial delay or offset', async t => {
-  for (const state of ['ready', 'empty', 'legacy', 'subscriptions', 'both_migrations']) {
+  for (const state of ['ready', 'empty', 'legacy', 'subscriptions', 'both_migrations', 'executor_subscriptions']) {
     const f = await localDatabase({ empty: state !== 'ready' }); let ready;
     try {
       if (state === 'legacy') await legacySchema(f);
       if (state === 'both_migrations') await legacySchema(f);
-      if (state === 'subscriptions') await ensureSchema(f.db);
-      if (['subscriptions', 'both_migrations'].includes(state)) await f.db.query('ALTER TABLE admins DROP COLUMN notify_new_requests');
+      if (['subscriptions', 'executor_subscriptions'].includes(state)) await ensureSchema(f.db);
+      if (state === 'executor_subscriptions') await f.db.query('ALTER TABLE admins DROP COLUMN notify_executor_registrations');
+      if (['subscriptions', 'both_migrations', 'executor_subscriptions'].includes(state)) await f.db.query('ALTER TABLE admins DROP COLUMN notify_new_requests');
       const stop = new AbortController(); const methods = [];
       const api = { async call(method, params) {
         methods.push(method);
@@ -483,7 +484,7 @@ async function legacySchema(f, { subscriptions = true } = {}) {
     .replace(/    CONSTRAINT requests_comment_length CHECK \([\s\S]*?\),\n/, '')
     .replace('requests_at_least_one_contact', 'requests_one_contact').replace('num_nonnulls(client_username, client_email, client_phone) >= 1', 'num_nonnulls(client_username, client_email, client_phone) = 1')
     .replaceAll('public.', `"${f.schema}".`);
-  if (!subscriptions) sql = sql.replace('    active boolean NOT NULL DEFAULT true,\n    notify_new_requests boolean NOT NULL DEFAULT false\n', '    active boolean NOT NULL DEFAULT true\n');
+  if (!subscriptions) sql = sql.replace('    active boolean NOT NULL DEFAULT true,\n    notify_new_requests boolean NOT NULL DEFAULT false,\n    notify_executor_registrations boolean NOT NULL DEFAULT false\n', '    active boolean NOT NULL DEFAULT true\n');
   await f.db.query(sql);
   const cols = await f.db.query("SELECT FROM information_schema.columns WHERE table_schema=$1 AND table_name='requests' AND column_name='client_comment'", [f.schema]);
   assert.equal(cols.rowCount, 0);
@@ -681,7 +682,7 @@ test('full catalog parity: fresh initialization equals manual and automatic migr
   const fresh = await fixture(t);
   const expected = await schemaSnapshot(fresh.db, fresh.schema);
   assert.equal(expected.tables.length, 8);
-  assert.equal(expected.columns.length, 62);
+  assert.equal(expected.columns.length, 63);
   assert.equal(expected.constraints.length, 45);
   assert.equal(expected.indexes.length, 26);
   assert.equal(expected.sequences.length, 6);
@@ -693,7 +694,7 @@ test('full catalog parity: fresh initialization equals manual and automatic migr
     const request = await history(old.db, service);
     const migrate = async () => {
       if (mode === 'automatic') return ensureSchema(old.db);
-      for (const name of ['002_request_details.sql', '003_admin_request_subscriptions.sql']) {
+      for (const name of ['002_request_details.sql', '003_admin_request_subscriptions.sql', '004_executor_registration_subscriptions.sql']) {
         await old.db.query(readFileSync(new URL('../sql/'+name, import.meta.url), 'utf8').replaceAll('public.', `"${old.schema}".`));
       }
     };

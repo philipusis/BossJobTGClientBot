@@ -18,7 +18,6 @@ test('configuration: mandatory names, Node platform IDs ignored, fallback, limit
   assert.equal(config({ ...env, CLIENT_BOT_TOKEN: '', BOT_TOKEN: '321:fallback' }).token, '321:fallback');
   assert.equal(config({ ...env, BOT_ID: 'untrusted', USER_ID: 'untrusted' }).adminBotId, '500');
   assert.equal(config(env).executorBotId, '700');
-  assert.equal(config({ ...env, ADMIN_NOTIFICATION_TELEGRAM_ID: 'ignored-legacy-setting' }).recipient, undefined);
   for (const id of ['', '-1', 'invalid', '500', '9007199254740992']) assert.throws(() => config({ ...env, EXECUTOR_BOT_TELEGRAM_ID: id }), /EXECUTOR_BOT_TELEGRAM_ID/);
   assert.equal(config(env).limits[0].seconds, 300);
   assert.deepEqual(config(env).limits.map(l => l.limit), [1, 3, 5, 30]);

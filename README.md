@@ -217,3 +217,5 @@ Bothost подтверждает managed Postgres на [странице пла�
 ## Сверка структуры БД
 
 `npm run check:schema` сравнивает текущую public локальной Windows PostgreSQL с временной схемой штатного инициализатора. Рабочие данные и схема не меняются. Нужны подтверждённые TEST_*; для удалённой БД команда запрещена. `npm run test:db` также проверяет полное совпадение свежей схемы с результатом миграций 002/003, включая порядок колонок. [Результаты и методика](docs/schema-verification.md).
+
+Подписка на регистрации исполнителей хранится отдельно в admins.notify_executor_registrations. Клиент автоматически применяет отсутствующую миграцию 004, но продолжает адресовать request_created/global_limit только по notify_new_requests. [Контракт](docs/executor-registration-subscriptions.md).
