@@ -1,6 +1,6 @@
 # BossJobTGClientBot — клиентский бот JobsTGBot
 
-Самостоятельное приложение **Node.js 22.24.0**, JavaScript ESM без сборки, `pg 8.16.3`. Целевой репозиторий: `git@github.com:philipusis/BossJobTGClientBot.git`. Весь код, зависимости, lock-файл, SQL и тесты находятся здесь. Админский и исполнительский боты работают независимыми процессами через общую PostgreSQL; общих импортов и пакетов нет.
+Самостоятельное приложение **Node.js 22.x**, JavaScript ESM без сборки, `pg 8.16.3`. Целевой репозиторий: `git@github.com:philipusis/BossJobTGClientBot.git`. Весь код, зависимости, lock-файл, SQL и тесты находятся здесь. Админский и исполнительский боты работают независимыми процессами через общую PostgreSQL; общих импортов и пакетов нет.
 
 Реализация создана с нуля. Старые клиентские исходники и история не использовались. Это самостоятельный Git-репозиторий, подключаемый к основному проекту через submodule; основной проект хранит указатель на конкретный коммит. Изменения и публикация выполняются только по явной команде владельца.
 
@@ -11,8 +11,8 @@
 ```sh
 git clone git@github.com:philipusis/BossJobTGClientBot.git
 cd BossJobTGClientBot
-nvm install
-nvm use
+nvm install 22
+nvm use 22
 npm ci
 cp .env.example .env
 # Заполните собственный .env
@@ -23,12 +23,12 @@ npm start
 
 ```sh
 cd /mnt/f/code/jobstgbot/bots/client
-nvm use
+nvm use 22
 npm ci
 npm start
 ```
 
-Node.js 24 не поддерживается. `.nvmrc`/`.node-version` фиксируют 22.24.0, как у работающих ботов. `engines` и `.npmrc` ограничивают установку веткой 22.x. Точка входа — `index.js`, `npm start` запускает `node index.js` в foreground с журналом stdout/stderr. Docker, сборка, HTTP-сервер и соседние репозитории не нужны.
+Node.js 24 не поддерживается. `nvm use 22` выбирает установленную версию Node.js 22.x. `engines` и `.npmrc` ограничивают установку веткой 22.x. Точка входа — `index.js`, `npm start` запускает `node index.js` в foreground с журналом stdout/stderr. Docker, сборка, HTTP-сервер и соседние репозитории не нужны.
 
 Из основного проекта с активированным Node.js 22: `./start-client.sh`. Скрипт определяет свой каталог, проверяет Node.js и собственные зависимости, удаляет прежний `bots/client/logs/client.log`, выполняет `exec node index.js` и записывает оба потока в новый файл. Сигналы и код завершения сохраняются. Просмотр: `tail -f bots/client/logs/client.log`. Скрипт фиксируется с executable bit (Git mode `100755`). На Bothost этот корневой скрипт не нужен.
 

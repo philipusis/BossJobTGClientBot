@@ -25,7 +25,7 @@
 Повторить из корня самостоятельного репозитория на Node.js 22:
 
 ```sh
-nvm use
+nvm use 22
 npm ci
 npm run check
 npm test
