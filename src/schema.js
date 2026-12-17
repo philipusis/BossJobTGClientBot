@@ -8,12 +8,10 @@ export class SchemaError extends Error {
 export async function checkSchema(connection) {
   const { rows: [state] } = await connection.query(`SELECT current_schema() AS name,
     ARRAY(SELECT relname::text FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relkind IN ('r','p')) AS tables,
-    (EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass(format('%I.requests',current_schema()))
-      AND attname='client_comment' AND atttypid='text'::regtype AND NOT attisdropped)
-     AND (SELECT count(*)=2 FROM pg_constraint WHERE conrelid=to_regclass(format('%I.requests',current_schema()))
-       AND conname IN ('requests_at_least_one_contact','requests_comment_length') AND convalidated)
-     AND NOT EXISTS(SELECT FROM pg_constraint WHERE conrelid=to_regclass(format('%I.requests',current_schema()))
-       AND conname='requests_one_contact')) AS details_ready,
+    EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass(format('%I.requests',current_schema()))
+      AND attname='client_comment' AND atttypid='text'::regtype AND NOT attisdropped) AS details_ready,
+    NOT EXISTS(SELECT FROM pg_constraint WHERE conrelid=to_regclass(format('%I.requests',current_schema()))
+      AND conname IN ('requests_one_contact','requests_at_least_one_contact')) AS optional_contacts_ready,
     EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass(format('%I.admins',current_schema()))
       AND attname='notify_new_requests' AND atttypid='boolean'::regtype AND attnotnull AND NOT attisdropped) AS subscriptions_ready,
     EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass(format('%I.admins',current_schema()))
@@ -27,7 +25,7 @@ export async function checkSchema(connection) {
       AND pg_get_constraintdef(oid) LIKE '%char_length(client_comment) <= 3000%') AS comment_length_ready`);
   if (!state.name || state.name.startsWith('pg_') || state.name === 'information_schema') throw new SchemaError();
   if (!tables.every(name => state.tables.includes(name)) || !state.details_ready || !state.subscriptions_ready
-      || !state.executor_subscriptions_ready || !state.manual_executors_ready || !state.comment_length_ready) {
+      || !state.executor_subscriptions_ready || !state.manual_executors_ready || !state.comment_length_ready || !state.optional_contacts_ready) {
     throw new SchemaError();
   }
 }

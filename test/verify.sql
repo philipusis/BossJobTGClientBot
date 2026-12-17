@@ -64,11 +64,7 @@ BEGIN
     UPDATE public.requests SET client_email = 'test@example.invalid',
         client_username = 'schema_verification', client_comment = 'Optional comment' WHERE id = request_id;
 
-    BEGIN
-        UPDATE public.requests SET client_phone = NULL,client_email = NULL,client_username = NULL WHERE id = request_id;
-        RAISE EXCEPTION 'Missing contact was accepted';
-    EXCEPTION WHEN check_violation THEN NULL;
-    END;
+    UPDATE public.requests SET client_phone = NULL,client_email = NULL,client_username = NULL WHERE id = request_id;
 
     BEGIN
         UPDATE public.requests SET client_comment = repeat('x',3001) WHERE id = request_id;

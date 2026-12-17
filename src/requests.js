@@ -1,4 +1,4 @@
-import { clientName, validatedContacts, clientComment, UserError, uuidPattern } from './input.js';
+import { profileName, accountUsername, UserError, uuidPattern } from './input.js';
 import { logger } from './logger.js';
 
 // Shared by every producer of requests, distinct from initialization,
@@ -49,21 +49,17 @@ export async function chooseExecutor(tx, serviceId) {
 }
 // Must be called inside transaction() / inbox transaction. No side effects in
 // memory: request, admin event, reply and processed either all commit or roll back.
-export function createRequest(tx, user, draft, settings) {
+export function createRequest(tx, user, { submissionKey, serviceId }, settings) {
   return logger.profile('request_create', async () => {
     await tx.query('SELECT pg_advisory_xact_lock($1::integer,$2::integer)', REQUEST_LOCK);
-    const existing = await previousRequest(tx, draft.submissionKey, user.id);
+    const existing = await previousRequest(tx, submissionKey, user.id);
     if (existing) return { request: existing, repeated: true };
-    const name = clientName(draft.name);
-    const savedContacts = validatedContacts(draft.contacts);
-    const comment = clientComment(draft.comment);
-    if (savedContacts.username && savedContacts.username !== user.username) throw new UserError('Ваш username изменился. Обновите Telegram-контакт или удалите его перед сохранением.');
     // Snapshot subscribers under row locks; toggles serialize with this transaction.
     // No subscribers is valid and must not prevent a client from submitting.
     const { rows: subscribers } = await tx.query(`SELECT telegram_user_id FROM admins
       WHERE active AND notify_new_requests ORDER BY id FOR SHARE`);
     const recipients = subscribers.map(admin => admin.telegram_user_id);
-    const executorId = await chooseExecutor(tx, draft.serviceId);
+    const executorId = await chooseExecutor(tx, serviceId);
     // PostgreSQL time AFTER lock waits, retaining microseconds as text.
     const { rows: [{ at }] } = await tx.query('SELECT clock_timestamp()::text AS at');
     const limits = settings.limitsEnabled === false ? [] : await checkLimits(tx, user.id, settings.limits, at);
@@ -75,10 +71,9 @@ export function createRequest(tx, user, draft, settings) {
       return { limited: true, retryAt: new Date(Math.max(...limits.map(l => new Date(l.retry_at).getTime()))), reasons: limits.map(l => l.kind) };
     }
     const { rows: [request] } = await tx.query(`INSERT INTO requests
-      (submission_key,created_at,service_id,client_telegram_user_id,client_name,client_username,client_phone,client_email,executor_id,client_comment)
-      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
-    [draft.submissionKey, at, draft.serviceId, user.id, name,
-      savedContacts.username || null, savedContacts.phone || null, savedContacts.email || null, executorId, comment]);
+      (submission_key,created_at,service_id,client_telegram_user_id,client_name,client_username,executor_id)
+      VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+    [submissionKey, at, serviceId, user.id, profileName(user), accountUsername(user.username), executorId]);
     await adminEvent(tx, settings, recipients, `request-created:${request.id}`, { v: 1, type: 'request_created' }, request.id);
     if (executorId) {
       // chooseExecutor holds this executor FOR SHARE until commit. Both
@@ -95,7 +90,8 @@ export function createRequest(tx, user, draft, settings) {
 }
 export function ownRequest(tx, id, userId) {
   return logger.profile('request_view', async () => {
-    const { rows: [row] } = await tx.query(`SELECT r.*,s.title FROM requests r JOIN services s ON s.id=r.service_id
+    const { rows: [row] } = await tx.query(`SELECT r.*,s.title,e.name AS executor_name,e.telegram_username AS executor_username
+      FROM requests r JOIN services s ON s.id=r.service_id LEFT JOIN executors e ON e.id=r.executor_id
       WHERE r.id=$1 AND r.client_telegram_user_id=$2`, [id, userId]);
     if (!row) throw new UserError('Запрос не найден или недоступен. Обновите список своих запросов.');
     return row;

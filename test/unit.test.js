@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { config, loadLocalEnv } from '../src/config.js';
-import { clientName, contact, ownContact, validatedContacts, clientComment, context, sanitizeUpdate } from '../src/input.js';
+import { profileName, accountUsername, context, sanitizeUpdate } from '../src/input.js';
 import { createLogger, safeCode, setLogger } from '../src/logger.js';
 import { Poller } from '../src/polling.js';
 import { Telegram, TelegramError, retryMs } from '../src/telegram.js';
@@ -46,25 +46,20 @@ test('only own .env; environment including empty value wins; no .env supported',
     assert.equal(config(loadLocalEnv({ ...env }, join(dir, 'missing'))).token, env.CLIENT_BOT_TOKEN);
   } finally { rmSync(dir, { recursive: true }); }
 });
-test('name validation and exactly typed contacts', () => {
-  assert.equal(clientName('  Иван  '), 'Иван');
-  for (const value of ['', ' ', 'a'.repeat(201), 'x\ny', '\0', null]) assert.throws(() => clientName(value));
-  assert.equal(clientName('a'.repeat(200)).length, 200);
-  assert.deepEqual(contact('phone', '+7 (999) 123-45-67'), { type: 'phone', value: '+79991234567' });
-  assert.equal(contact('email', 'name+tag@example.com').value, 'name+tag@example.com');
-  assert.equal(contact('username', 'Alice_1').value, 'Alice_1');
-  for (const [type, value] of [['username', undefined], ['username', '@alice'], ['phone', 'abc'], ['phone', '123'], ['phone', '1'.repeat(16)], ['email', 'a@b'], ['email', 'a..b@c.com'], ['email', 'a\nb@c.com'], ['unknown', 'x']]) assert.throws(() => contact(type, value));
-});
-test('own request_contact only, absent user_id and foreign contact rejected', () => {
-  assert.equal(ownContact({ contact: { user_id: 1, phone_number: '+79991234567' } }, { id: 1 }).type, 'phone');
-  for (const id of [2, undefined]) assert.throws(() => ownContact({ contact: { user_id: id, phone_number: '+79991234567' } }, { id: 1 }));
+test('client identity comes from the Telegram profile', () => {
+  assert.equal(profileName({ first_name: ' Анна', last_name: 'Иванова  ' }), 'Анна Иванова');
+  assert.equal(profileName({ username: 'Client_test' }), 'Client_test');
+  assert.equal(profileName({}), 'Клиент');
+  assert.equal([...profileName({ first_name: '🔧'.repeat(250) })].length, 200);
+  assert.equal(accountUsername('bad/path'), null);
 });
 test('private chat and input allowlist', () => {
-  const u = { update_id: 1, message: { from: { id: 1, first_name: 'secret' }, chat: { id: 1, type: 'private' }, text: 'name', reply_to_message: { text: 'secret' } } };
+  const u = { update_id: 1, message: { from: { id: 1, first_name: 'Анна' }, chat: { id: 1, type: 'private' }, text: 'name', reply_to_message: { text: 'secret' } } };
   assert.ok(context(u));
   assert.equal(context({ message: { ...u.message, chat: { id: 1, type: 'group' } } }), null);
   assert.equal(context({ message: { ...u.message, chat: { id: 2, type: 'private' } } }), null);
   assert.equal(context({ callback_query: { from: { id: 1 }, data: 'menu' } }), null);
+  assert.equal(sanitizeUpdate(u).message.from.first_name, 'Анна');
   assert.ok(!JSON.stringify(sanitizeUpdate(u)).includes('secret'));
 });
 test('polling persists commit before offset, empty/error/restart and shutdown batch', async () => {
@@ -102,17 +97,19 @@ test('safe logs exclude values, free-form codes, stacks and IDs at every level',
     assert.equal(lines.length, { debug: 4, info: 3, warn: 2, error: 1, silent: 0 }[level]);
   }
 });
-test('Russian views, Telegram size budgets, no invented lifecycle or executor contacts', () => {
-  const draft = { name: 'a'.repeat(200), title: 'b'.repeat(200), contacts: { email: 'a@example.com' }, revision: '12345678', submissionKey: '6763b8c2-9ec7-4e31-bd49-dc3ea80b01ed' };
-  for (const message of [view.commentPrompt(draft), view.contactPrompt(draft), view.namePrompt(draft)]) {
-    assert.ok([...message.text].length <= 4096);
-    for (const row of message.reply_markup.inline_keyboard) for (const b of row) assert.ok(Buffer.byteLength(b.callback_data) <= 64);
+test('confirmation uses the same direct chat invitation for every name', () => {
+  for (const name of ['Анна', 'Илья', 'Саша']) {
+    const message = view.success({ executor_id: 1, executor_name: name, executor_username: 'worker_test' });
+    assert.equal(message.text, `Ваш запрос принят. В ближайшее время с вами свяжется ${name}, или вы можете написать в чат прямо сейчас.`);
+    assert.deepEqual(message.reply_markup.inline_keyboard[0], [{ text: 'Написать исполнителю', url: 'https://t.me/worker_test' }]);
+    assert.deepEqual(replyMessage({ recipient_chat_id: 1, payload: { v: 1, type: 'client_reply', ...message } }), message);
   }
-  assert.equal(view.commentPrompt(draft).text, 'Если хотите, оставьте дополнительный комментарий');
-  assert.equal(view.commentPrompt(draft).reply_markup.inline_keyboard[0][0].text, 'Пропустить');
-  assert.equal(view.commentPrompt(draft).reply_markup.inline_keyboard.at(-1)[0].text, '❌ Отмена');
-  const r = { id: 1, executor_id: null, created_at: new Date(), title: 'Работа', client_name: 'Клиент', client_phone: '+79991234567' };
-  assert.equal(view.success(r).text, 'Мы получили ваш запрос. В ближайшее время исполнитель свяжется с вами\n\n' + view.requestCard(r).text);
+  for (const username of [null, 'bad/path']) {
+    const message = view.success({ executor_id: 1, executor_name: 'Анна', executor_username: username, client_username: 'Client_test' });
+    assert.equal(message.text, 'Ваш запрос принят. В ближайшее время с вами свяжется Анна.');
+    assert.deepEqual(message.reply_markup.inline_keyboard, [[view.newRequest()]]);
+  }
+  assert.equal(view.success({ executor_id: null }).text, 'Ваш запрос принят. Исполнитель пока не назначен.');
   assert.throws(() => replyMessage({ recipient_chat_id: 1, payload: { v: 1, type: 'request_created' } }));
 });
 test('runtime resources are local and SQL includes all canonical tables', () => {
@@ -123,35 +120,16 @@ test('runtime resources are local and SQL includes all canonical tables', () => 
   assert.ok(Object.values(pkg.dependencies).every(v => !/file:|link:|workspace:/.test(v)));
 });
 
-test('multiple typed contacts require at least one; comment is optional and Unicode bounded', () => {
-  assert.deepEqual(validatedContacts({ username: 'Client_test', phone: '+7 (999) 123-45-67', email: 'a@example.com' }),
-    { username: 'Client_test', phone: '+79991234567', email: 'a@example.com' });
-  for (const value of [{}, null, [], { telegram_id: '123' }, { phone: '' }, { email: 'bad', phone: '+79991234567' }]) {
-    assert.throws(() => validatedContacts(value));
-  }
-  for (const value of [undefined, null, '', ' \n ']) assert.equal(clientComment(value), null);
-  assert.equal(clientComment('  Первая строка\nВторая  '), 'Первая строка\nВторая');
-  assert.equal([...clientComment('🛠'.repeat(3000))].length, 3000);
-  for (const value of ['x'.repeat(3001), '🛠'.repeat(3001), 'a\0b', {}]) assert.throws(() => clientComment(value));
-});
-test('detail and saved card show all contacts/comment, no number, name label or assignment; fit Telegram', () => {
+test('historical request card preserves contacts and comment within the Telegram limit', () => {
   const r = { id: '7654321', executor_id: 45, created_at: '2026-12-11T12:00:00Z', title: 'Р'.repeat(200),
     client_name: 'К'.repeat(200), client_username: 'A'.repeat(32), client_phone: '+79991234567',
     client_email: 'x'.repeat(64) + '@' + 'a'.repeat(63) + '.' + 'b'.repeat(63) + '.' + 'c'.repeat(61),
     client_comment: '🛠'.repeat(3000) };
-  for (const executor of [45, null]) {
-    r.executor_id = executor;
-    const card = view.requestCard(r), saved = view.success(r);
-    assert.equal(saved.text, 'Мы получили ваш запрос. В ближайшее время исполнитель свяжется с вами\n\n' + card.text);
-    assert.deepEqual(saved.reply_markup, card.reply_markup);
-    for (const message of [card, saved]) {
-      assert.ok([...message.text].length <= 4096);
-      assert.equal(replyMessage({ recipient_chat_id: 1, payload: { v: 1, type: 'client_reply', ...message } }).text, message.text);
-      assert.doesNotMatch(message.text, /7654321|№|Имя:|Исполнитель|Заявк/);
-      assert.match(message.text, /Клиент:/);
-      for (const field of ['client_username', 'client_phone', 'client_email', 'client_comment']) assert.ok(message.text.includes(r[field]));
-    }
-  }
+  const card = view.requestCard(r);
+  assert.ok([...card.text].length <= 4096);
+  assert.doesNotMatch(card.text, /7654321|№|Имя:|Исполнитель/);
+  assert.match(card.text, /Клиент:/);
+  for (const field of ['client_username', 'client_phone', 'client_email', 'client_comment']) assert.ok(card.text.includes(r[field]));
   assert.doesNotMatch(view.requestCard({ ...r, client_comment: null }).text, /Комментарий/);
 });
 

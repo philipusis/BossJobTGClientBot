@@ -61,7 +61,6 @@ export function config(env = process.env, { databaseOnly = false } = {}) {
     workerInterval: number('WORKER_INTERVAL_MS', 500, 10, 10000),
     leaseSeconds: number('QUEUE_LEASE_SECONDS', 120, 90, 600),
     notificationInterval: number('NOTIFICATION_INTERVAL_MS', 1100, 1000, 10000),
-    draftTtl: number('DRAFT_TTL_SECONDS', 1800, 60, 86400) * 1000,
     limitsEnabled: limitsEnabled === 'true',
     limits: [
       { kind: 'cooldown', personal: true, limit: 1, seconds: number('REQUEST_COOLDOWN_SECONDS', 300, 1, 86400) },

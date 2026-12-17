@@ -7,7 +7,7 @@ import { once } from 'node:events';
 import { localDatabase } from './local-db.js';
 import { schemaSnapshot } from './schema-snapshot.js';
 import { createDatabase, transaction, acquireLeadership } from '../src/db.js';
-import { createRequest, previousRequest, checkLimits, ownRequest } from '../src/requests.js';
+import { createRequest, checkLimits, ownRequest } from '../src/requests.js';
 import { Handlers } from '../src/handlers.js';
 import * as queues from '../src/queues.js';
 import { sendNext } from '../src/notifications.js';
@@ -17,9 +17,9 @@ import { createLogger, setLogger } from '../src/logger.js';
 
 setLogger(createLogger('silent'));
 const botId = '800000001', adminBotId = '800000002', recipient = '800000003', executorBotId = '800000004';
-const user = { id: 700000001, username: 'Client_test' };
-const draft = serviceId => ({ serviceId, submissionKey: randomUUID(), name: 'Тестовый клиент', contacts: { phone: '+79991234567' } });
-const settings = f => ({ ...f.settings, token: '800000001:fake', adminBotId, recipient, executorBotId, limitsEnabled: true, draftTtl: 1800000, workerInterval: 10, notificationInterval: 1000 });
+const user = { id: 700000001, first_name: 'Тестовый', last_name: 'Клиент', username: 'Client_test' };
+const draft = serviceId => ({ serviceId, submissionKey: randomUUID() });
+const settings = f => ({ ...f.settings, token: '800000001:fake', adminBotId, recipient, executorBotId, limitsEnabled: true, workerInterval: 10, notificationInterval: 1000 });
 async function fixture(t, options) {
   const f = await localDatabase(options); t.after(() => f.close()); return f;
 }
@@ -64,21 +64,17 @@ function dialog(f, { who = user, handlers = new Handlers({ botId, settings: sett
     });
     return (await f.db.query('SELECT payload FROM notifications WHERE bot_id=$1 AND event_key LIKE $2 ORDER BY id', [botId, `${botId}:${sender.id}:client-reply:${updateId}:%`])).rows.map(r => r.payload);
   };
-  return { send, handlers, getDraft: () => handlers.drafts.get(`${botId}:${who.id}:${who.id}:request`),
-    async reachComment(service) {
-      await send(`pick:${service}`, { callback: true });
-      await send('Тестовое имя');
-      assert.equal(this.getDraft().stage, 'comment');
-      return this.getDraft();
-    }
-  };
+  return { send, handlers, async selectButton() {
+    const [catalog] = await send('/start');
+    return catalog.reply_markup.inline_keyboard[0][0].callback_data;
+  } };
 }
 
 test('atomic creation, exact admin contract, idempotency before limits and foreign key owner', async t => {
   const f = await fixture(t), { service } = await seed(f.db), d = draft(service);
   const first = await submit(f, d);
   assert.equal(first.request.executor_id, null);
-  assert.equal(first.request.client_email, null); assert.equal(first.request.client_username, null);
+  assert.equal(first.request.client_email, null); assert.equal(first.request.client_username, user.username);
   await f.db.query('UPDATE services SET active=false WHERE id=$1', [service]);
   const second = await submit(f, d);
   assert.equal(second.request.id, first.request.id); assert.ok(second.repeated);
@@ -113,12 +109,11 @@ test('concurrent same submission creates one request and one business event', as
   assert.equal(new Set(results.map(r => r.request.id)).size, 1);
   assert.equal(await count(f.db, 'requests'), 1); assert.equal(await count(f.db, 'notifications'), 1);
 });
-test('disabled and deleted service cannot be confirmed; username must still match', async t => {
+test('disabled and deleted service cannot be selected', async t => {
   const f = await fixture(t), { service } = await seed(f.db), d = draft(service);
   await f.db.query('UPDATE services SET active=false'); await assert.rejects(submit(f, d), /недоступен/);
   await f.db.query('DELETE FROM services'); await assert.rejects(submit(f, d), /недоступен/);
   assert.equal(await count(f.db, 'requests'), 0);
-  await assert.rejects(submit(f, { ...d, contacts: { username: 'oldname', phone: '+79991234567' } }), /username изменился/);
 });
 test('all four limits and exact open-left/closed-right microsecond boundaries', async t => {
   const f = await fixture(t), { service } = await seed(f.db), s = settings(f);
@@ -214,70 +209,36 @@ test('assignment locks prevent concurrent disable/unlink until commit; old reque
   await sleep(40); assert.equal(disabled, false); unlock(); await creating; await changing;
   assert.equal((await ownRequest(f.db, inserted.request.id, user.id)).executor_id, ids[0]);
 });
-test('phone contact ownership and cancellation before submission', async t => {
-  const f = await fixture(t), { service } = await seed(f.db), d = dialog(f, { who: { id: user.id } });
-  await d.send(`pick:${service}`, { callback: true }); await d.send('Имя');
-  await d.send(`c:${d.getDraft().revision}:phone`, { callback: true });
-  const invalid = await d.send({ contact: { user_id: 999, phone_number: '+79991234567' } });
-  assert.match(invalid[0].text, /Чужой/);
-  const messages = await d.send({ contact: { user_id: user.id, phone_number: '+79991234567' } });
-  assert.equal(messages[0].reply_markup.remove_keyboard, true);
-  assert.match(messages.at(-1).text, /комментарий/);
-  assert.deepEqual(d.getDraft().contacts, { phone: '+79991234567' });
-  await d.send(`d:${d.getDraft().revision}:cancel`, { callback: true });
-  assert.equal(await count(f.db, 'requests'), 0);
-  assert.equal((await f.db.query('SELECT count(*) AS n FROM notifications WHERE bot_id=$1', [adminBotId])).rows[0].n, '0');
-  assert.equal(d.getDraft(), undefined);
-});
-test('dialog Telegram without username, email validation and single contact', async t => {
-  const f = await fixture(t), { service } = await seed(f.db), d = dialog(f, { who: { id: user.id } });
-  await d.send(`pick:${service}`, { callback: true });
-  const [contacts] = await d.send('Имя');
-  assert.deepEqual(contacts.reply_markup.inline_keyboard.flat().map(b => b.text), ['Телефон', 'Email', '❌ Отмена']);
-  await d.send(`c:${d.getDraft().revision}:email`, { callback: true });
-  const messages = await d.send('invalid'); assert.match(messages[0].text, /корректный email/);
-  const [comment] = await d.send('client@example.com');
-  await d.send(comment.reply_markup.inline_keyboard[0][0].callback_data, { callback: true });
-  const r = (await f.db.query('SELECT * FROM requests')).rows[0];
-  assert.equal(r.client_email, 'client@example.com'); assert.equal(r.client_username, null); assert.equal(r.client_phone, null);
-});
-test('commit loss, repeated callback after restart, foreign key protection and own cards', async t => {
-  const f = await fixture(t), { service } = await seed(f.db), d = dialog(f), p = await d.reachComment(service);
-  const save = `save:${p.submissionKey}:${p.revision}`;
-  await d.send(save, { callback: true });
-  const r = (await f.db.query('SELECT * FROM requests')).rows[0];
-  // Simulate user never receiving the outbox response, then process same key
-  // from a brand new process with no draft and a different update ID.
+test('one tap assigns the request and opens the executor chat even for a client without a username', async t => {
+  const f = await fixture(t), { ids: [executor] } = await seed(f.db, { executors: 1 });
+  await f.db.query("UPDATE executors SET name='Мария',telegram_username='worker_test' WHERE id=$1", [executor]);
+  const d = dialog(f, { who: { id: user.id, first_name: 'Иван', last_name: 'Петров' } });
+  const button = await d.selectButton();
+  const [message] = await d.send(button, { callback: true });
+  assert.equal(message.text, 'Ваш запрос принят. В ближайшее время с вами свяжется Мария, или вы можете написать в чат прямо сейчас.');
+  assert.equal(message.reply_markup.inline_keyboard[0][0].url, 'https://t.me/worker_test');
+  const { rows: [r] } = await f.db.query('SELECT * FROM requests');
+  assert.equal(r.client_name, 'Иван Петров');
+  assert.equal(r.executor_id, executor);
+  for (const field of ['client_phone','client_email','client_username','client_comment']) assert.equal(r[field], null);
   const restarted = dialog(f, { start: 100 });
-  let messages = await restarted.send(save, { callback: true }); assert.match(messages[0].text, /Мы получили ваш запрос\. В ближайшее время исполнитель свяжется с вами/); assert.match(messages[0].text, /Клиент: Тестовое имя/);
-  messages = await restarted.send(save, { callback: true, sender: { id: 999 } }); assert.match(messages[0].text, /Кнопка недоступна/); assert.ok(!messages[0].text.includes('Тестовое имя'));
-  messages = await restarted.send(`request:${r.id}`, { callback: true, sender: { id: 999 } }); assert.ok(!JSON.stringify(messages).includes('Client_test'));
+  assert.deepEqual((await restarted.send(button, { callback: true }))[0], message);
+  assert.match((await restarted.send(button, { callback: true, sender: { id: 999 } }))[0].text, /недоступна/);
+  assert.match((await restarted.send(`request:${r.id}`, { callback: true, sender: { id: 999 } }))[0].text, /недоступен/);
   assert.equal(await count(f.db, 'requests'), 1);
-  await f.db.query('UPDATE services SET active=false');
-  messages = await restarted.send(`request:${r.id}`, { callback: true }); assert.match(messages[0].text, /Тестовое имя/);
-  assert.equal((await f.db.query('SELECT count(*) AS n FROM notifications WHERE bot_id=$1', [adminBotId])).rows[0].n, '1');
+  assert.equal((await f.db.query('SELECT count(*)::int AS n FROM notifications WHERE bot_id IN ($1,$2)', [adminBotId, executorBotId])).rows[0].n, 2);
 });
-test('draft expiry/restart, chat isolation, help/start and group callbacks', async t => {
-  const f = await fixture(t), { service } = await seed(f.db); let now = Date.now();
-  const handlers = new Handlers({ botId, settings: settings(f), now: () => now }), d = dialog(f, { handlers });
-  assert.match((await d.send('/help'))[0].text, /Выберите/);
-  assert.equal((await d.send('menu', { callback: true, chatType: 'group' })).length, 0);
-  const p = await d.reachComment(service); now += settings(f).draftTtl + 1;
-  assert.match((await d.send(`save:${p.submissionKey}:${p.revision}`, { callback: true }))[0].text, /устарело/);
-  const restarted = dialog(f, { start: 100 });
-  assert.match((await restarted.send(`save:${p.submissionKey}:${p.revision}`, { callback: true }))[0].text, /устарело/);
+
+test('legacy unfinished selections return to the catalog, group callbacks are ignored', async t => {
+  const f = await fixture(t), { service } = await seed(f.db), d = dialog(f);
+  assert.match((await d.send('/help'))[0].text, /Выберите услугу/);
+  for (const old of [`service:${service}`, `pick:${service}`, `save:${randomUUID()}:12345678`]) {
+    assert.match((await d.send(old, { callback: true }))[0].text, /устарела/);
+  }
+  assert.equal((await d.send(await d.selectButton(), { callback: true, chatType: 'group' })).length, 0);
   assert.equal(await count(f.db, 'requests'), 0);
-  assert.equal((await d.send('/start'))[0].text, 'Чем мы можем вам помочь?');
 });
-test('memory changes only after commit; rolled-back confirmation remains retryable', async t => {
-  const f = await fixture(t), { service } = await seed(f.db), d = dialog(f), p = await d.reachComment(service);
-  const save = `save:${p.submissionKey}:${p.revision}`;
-  await assert.rejects(d.send(save, { callback: true, beforeCommit: () => { throw new Error('forced rollback'); } }));
-  assert.equal(d.getDraft().submissionKey, p.submissionKey); assert.equal(await count(f.db, 'requests'), 0);
-  const row = (await f.db.query("SELECT * FROM telegram_updates WHERE status='processing'")).rows[0];
-  await queues.processUpdate(f.db, row, (tx, update) => d.handlers.handle(tx, update));
-  assert.equal(await count(f.db, 'requests'), 1); assert.equal(d.getDraft(), undefined);
-});
+
 test('active catalog, empty and stale pages, descriptions; own request pagination', async t => {
   const f = await fixture(t), d = dialog(f);
   assert.match((await d.send('catalog:0', { callback: true })).at(-1).text, /нет/);
@@ -290,7 +251,6 @@ test('active catalog, empty and stale pages, descriptions; own request paginatio
   assert.equal(lastPage.text, 'Чем мы можем вам помочь?');
   assert.ok(lastPage.reply_markup.inline_keyboard.flat().some(b => b.callback_data === 'catalog:0'));
   assert.doesNotMatch(JSON.stringify(lastPage), /Обновить|Главное меню/);
-  assert.match((await d.send(`service:${service}`, { callback: true }))[0].text, /Описание/);
   for (let i = 0; i < 10; i++) await history(f.db, service);
   await history(f.db, service, { who: 999 });
   await f.db.query('UPDATE services SET active=false');
@@ -412,66 +372,25 @@ test('canonical schema constraints verified in isolated schema', async t => {
   assert.equal(await count(f.db, 'requests'), 0);
 });
 
-test('all contacts and optional comment survive atomic creation/replay; database enforces minimum and length', async t => {
-  const f = await fixture(t), { service } = await seed(f.db);
-  const d = { ...draft(service), contacts: { username: user.username, phone: '+79991234567', email: 'all@example.com' }, comment: '  Позвоните вечером\nПосле 18:00  ' };
-  const first = await submit(f, d);
-  assert.equal(first.request.client_comment, 'Позвоните вечером\nПосле 18:00');
-  for (const type of ['username', 'phone', 'email']) assert.equal(first.request['client_' + type], d.contacts[type]);
-  const again = await submit(f, { ...d, contacts: {}, comment: 'changed' });
-  assert.equal(again.request.id, first.request.id); assert.equal(again.request.client_comment, first.request.client_comment);
-  assert.equal(await count(f.db, 'notifications'), 1);
-  await assert.rejects(f.db.query('UPDATE requests SET client_username=NULL,client_phone=NULL,client_email=NULL'), e => e.code === '23514');
-  await assert.rejects(f.db.query('UPDATE requests SET client_comment=$1', ['x'.repeat(3001)]), e => e.code === '23514');
-  await assert.rejects(f.db.query("UPDATE requests SET client_comment=' '"), e => e.code === '23514');
-  assert.equal((await ownRequest(f.db, first.request.id, user.id)).client_comment, first.request.client_comment);
-});
-test('typed comment submits immediately with the current username and opens the catalog again', async t => {
-  const f = await fixture(t), { service } = await seed(f.db), d = dialog(f);
-  await d.reachComment(service);
-  assert.match((await d.send('x'.repeat(3001)))[0].text, /3000/);
-  const comment = '🔧'.repeat(3000);
-  const [saved] = await d.send(comment, { sender: { id: user.id, username: 'Changed' } });
-  assert.match(saved.text, /^Мы получили ваш запрос\. В ближайшее время исполнитель свяжется с вами/);
-  assert.deepEqual(saved.reply_markup.inline_keyboard.flat().map(b => b.text), ['Создать ещё один запрос']);
-  const { rows: [r] } = await f.db.query('SELECT * FROM requests');
-  assert.equal(r.client_username, 'Changed');
-  assert.equal(r.client_comment, comment);
-  assert.ok(saved.text.endsWith(comment));
-  assert.equal(d.getDraft(), undefined);
-  const [catalog] = await d.send(saved.reply_markup.inline_keyboard[0][0].callback_data, { callback: true });
-  assert.equal(catalog.text, 'Чем мы можем вам помочь?');
-});
-test('a rate-limited typed comment is retained for retry after the cooldown', async t => {
+test('rate-limited selection can be retried with the same button', async t => {
   const f = await fixture(t), { service } = await seed(f.db), d = dialog(f);
   const recent = await history(f.db, service);
-  await d.reachComment(service);
-  const [limited] = await d.send('После обеда');
+  const select = await d.selectButton();
+  const [limited] = await d.send(select, { callback: true });
   const retry = limited.reply_markup.inline_keyboard[0][0];
   assert.equal(retry.text, 'Повторить отправку');
+  assert.equal(retry.callback_data, select);
   assert.equal(await count(f.db, 'requests'), 1);
   await f.db.query("UPDATE requests SET created_at=now()-interval '2 days' WHERE id=$1", [recent.id]);
   const [saved] = await d.send(retry.callback_data, { callback: true });
-  assert.match(saved.text, /Комментарий: После обеда/);
-  await d.send(retry.callback_data, { callback: true });
+  assert.match(saved.text, /^Ваш запрос принят/);
+  await d.send(select, { callback: true });
   assert.equal(await count(f.db, 'requests'), 2);
 });
-test('username disappears at submission: collect a fallback contact and retain the comment', async t => {
-  const f = await fixture(t), { service } = await seed(f.db), d = dialog(f);
-  await d.reachComment(service);
-  const sender = { id: user.id };
-  const [contacts] = await d.send('Вечером', { sender });
-  assert.match(contacts.text, /телефон или email/);
-  await d.send(`c:${d.getDraft().revision}:email`, { callback: true, sender });
-  await d.send('mail@example.com', { sender });
-  const { rows: [r] } = await f.db.query('SELECT * FROM requests');
-  assert.equal(r.client_username, null);
-  assert.equal(r.client_email, 'mail@example.com');
-  assert.equal(r.client_comment, 'Вечером');
-});
+
 test('assigned request enqueues exactly one executor event and admin event, repeats preserve both; client never sends them', async t => {
   const f = await fixture(t), { service, ids } = await seed(f.db, { executors: 1 });
-  const d = { ...draft(service), comment: 'Вечером', contacts: { username: user.username, phone: '+79991234567', email: 'all@example.com' } };
+  const d = draft(service);
   const results = await Promise.all(Array.from({ length: 4 }, () => submit(f, d)));
   assert.equal(new Set(results.map(r => r.request.id)).size, 1);
   const request = results[0].request;
@@ -534,39 +453,20 @@ test('disabled limits allow concurrent requests beyond all four quotas; events a
   await assert.rejects(submit(f, draft(service), user, disabled), /недоступен/);
 });
 
-test('start opens catalog, selecting a job skips only blank descriptions', async t => {
-  const f = await fixture(t), d = dialog(f);
-  assert.match((await d.send('/start'))[0].text, /нет/);
-  const { service } = await seed(f.db);
-  const [catalog] = await d.send('/start');
-  assert.equal(catalog.text, 'Чем мы можем вам помочь?');
-  const select = catalog.reply_markup.inline_keyboard[0][0].callback_data;
-  assert.equal(select, `service:${service}`);
-  const [details] = await d.send(select, { callback: true });
-  assert.match(details.text, /Описание/);
-  const [name] = await d.send(details.reply_markup.inline_keyboard[0][0].callback_data, { callback: true });
-  assert.equal(name.text, 'Как к вам обращаться?');
-  for (const description of ['', '   ']) {
-    await f.db.query('UPDATE services SET description=$1 WHERE id=$2', [description, service]);
-    assert.equal((await d.send(select, { callback: true }))[0].text, name.text);
-    assert.equal(d.getDraft().serviceId, service);
-  }
-});
-test('service selection respects commit and revalidates availability when skipping the comment', async t => {
+test('service selection respects commit and revalidates availability', async t => {
   const f = await fixture(t), { service } = await seed(f.db), d = dialog(f);
-  await assert.rejects(d.send(`pick:${service}`, { callback: true, beforeCommit: () => { throw new Error('forced rollback'); } }));
-  assert.equal(d.getDraft(), undefined);
+  const select = await d.selectButton();
+  assert.ok(Buffer.byteLength(select) <= 64);
+  await assert.rejects(d.send(select, { callback: true, beforeCommit: () => { throw new Error('forced rollback'); } }));
+  assert.equal(await count(f.db, 'requests'), 0);
   const row = (await f.db.query("SELECT * FROM telegram_updates WHERE status='processing'")).rows[0];
   await queues.processUpdate(f.db, row, (tx, update) => d.handlers.handle(tx, update));
-  assert.equal(d.getDraft().serviceId, service);
-  const [comment] = await d.send('Клиент');
-  const save = comment.reply_markup.inline_keyboard[0][0].callback_data;
+  assert.equal(await count(f.db, 'requests'), 1);
+  const newSelect = await d.selectButton();
+  assert.notEqual(newSelect, select);
   await f.db.query('UPDATE services SET active=false WHERE id=$1', [service]);
-  assert.match((await d.send(save, { callback: true }))[0].text, /недоступен/);
-  await f.db.query('DELETE FROM services WHERE id=$1', [service]);
-  assert.match((await d.send(save, { callback: true }))[0].text, /недоступен/);
-  assert.equal(await count(f.db, 'requests'), 0);
-  assert.equal((await f.db.query('SELECT count(*)::int AS n FROM notifications WHERE bot_id=$1', [adminBotId])).rows[0].n, 0);
+  assert.match((await d.send(newSelect, { callback: true }))[0].text, /недоступен/);
+  assert.equal(await count(f.db, 'requests'), 1);
 });
 
 test('request and limit events fan out only to active subscribers; retries never backfill', async t => {
