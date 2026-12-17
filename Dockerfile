@@ -1,6 +1,7 @@
 FROM node:22-bookworm-slim
 
-WORKDIR /app
+# Bothost can mount its deployment directory at /app.
+WORKDIR /usr/src/app
 ENV NODE_ENV=production
 
 COPY package.json package-lock.json .npmrc ./
@@ -10,4 +11,5 @@ COPY index.js ./
 COPY src/ ./src/
 
 USER node
-CMD ["node", "index.js"]
+RUN node --input-type=module -e "await import('./src/config.js')"
+CMD ["node", "/usr/src/app/index.js"]
