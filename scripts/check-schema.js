@@ -1,12 +1,10 @@
 import { localDatabase } from '../test/local-db.js';
 import { schemaSnapshot, schemaDifferences } from '../test/schema-snapshot.js';
-import { ensureSchema } from '../src/schema.js';
 import { createLogger, setLogger, safeCode } from '../src/logger.js';
 setLogger(createLogger('silent'));
 let fixture;
 try {
-  fixture = await localDatabase({ empty: true });
-  await ensureSchema(fixture.db);
+  fixture = await localDatabase();
   const expected = await schemaSnapshot(fixture.db, fixture.schema);
   const actual = await schemaSnapshot(fixture.db, 'public');
   const differences = schemaDifferences(expected, actual);

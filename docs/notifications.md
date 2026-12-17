@@ -4,7 +4,7 @@
 
 | Поле | Правило |
 | --- | --- |
-| `bot_id` | `ADMIN_BOT_TELEGRAM_ID`, настоящий Telegram ID админского бота. В документации админского репозитория это имя производителя `ADMIN_TELEGRAM_BOT_ID`; значение то же |
+| `bot_id` | `ADMIN_BOT_TELEGRAM_ID`, настоящий Telegram ID админского бота |
 | `recipient_chat_id` | Положительный telegram_user_id каждого admins с active=true AND notify_new_requests=true; окружение не задаёт получателя |
 | `event_key` | Стабильный уникальный ключ с ботом, получателем, типом и идентификатором события |
 | `request_id` | FK запроса для `request_created`, иначе NULL |

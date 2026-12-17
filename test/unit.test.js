@@ -104,18 +104,19 @@ test('safe logs exclude values, free-form codes, stacks and IDs at every level',
 });
 test('Russian views, Telegram size budgets, no invented lifecycle or executor contacts', () => {
   const draft = { name: 'a'.repeat(200), title: 'b'.repeat(200), contacts: { email: 'a@example.com' }, revision: '12345678', submissionKey: '6763b8c2-9ec7-4e31-bd49-dc3ea80b01ed' };
-  for (const message of [view.menu(), view.preview(draft), view.editMenu(draft), view.contactPrompt(draft), view.namePrompt(draft)]) {
-    assert.ok(message.text.length <= 4096);
+  for (const message of [view.commentPrompt(draft), view.contactPrompt(draft), view.namePrompt(draft)]) {
+    assert.ok([...message.text].length <= 4096);
     for (const row of message.reply_markup.inline_keyboard) for (const b of row) assert.ok(Buffer.byteLength(b.callback_data) <= 64);
   }
-  assert.equal(view.preview(draft).reply_markup.inline_keyboard[0][0].text, '💾 Сохранить');
-  assert.equal(view.preview(draft).reply_markup.inline_keyboard.at(-1)[0].text, '❌ Отмена');
+  assert.equal(view.commentPrompt(draft).text, 'Если хотите, оставьте дополнительный комментарий');
+  assert.equal(view.commentPrompt(draft).reply_markup.inline_keyboard[0][0].text, 'Пропустить');
+  assert.equal(view.commentPrompt(draft).reply_markup.inline_keyboard.at(-1)[0].text, '❌ Отмена');
   const r = { id: 1, executor_id: null, created_at: new Date(), title: 'Работа', client_name: 'Клиент', client_phone: '+79991234567' };
-  assert.equal(view.success(r).text, 'Запрос создан. В ближайшее время наш исполнитель с вами свяжется\n\n' + view.requestCard(r).text);
+  assert.equal(view.success(r).text, 'Мы получили ваш запрос. В ближайшее время исполнитель свяжется с вами\n\n' + view.requestCard(r).text);
   assert.throws(() => replyMessage({ recipient_chat_id: 1, payload: { v: 1, type: 'request_created' } }));
 });
 test('runtime resources are local and SQL includes all canonical tables', () => {
-  const sql = readFileSync(new URL('../sql/001_initial.sql', import.meta.url), 'utf8');
+  const sql = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
   assert.equal((sql.match(/CREATE TABLE/g) || []).length, 8);
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url)));
   assert.equal(pkg.dependencies.pg, '8.16.3'); assert.equal(pkg.engines.node, '>=22.0.0 <23');
@@ -130,21 +131,22 @@ test('multiple typed contacts require at least one; comment is optional and Unic
   }
   for (const value of [undefined, null, '', ' \n ']) assert.equal(clientComment(value), null);
   assert.equal(clientComment('  Первая строка\nВторая  '), 'Первая строка\nВторая');
-  assert.equal([...clientComment('🛠'.repeat(1500))].length, 1500);
-  for (const value of ['x'.repeat(1501), '🛠'.repeat(1501), 'a\0b', {}]) assert.throws(() => clientComment(value));
+  assert.equal([...clientComment('🛠'.repeat(3000))].length, 3000);
+  for (const value of ['x'.repeat(3001), '🛠'.repeat(3001), 'a\0b', {}]) assert.throws(() => clientComment(value));
 });
 test('detail and saved card show all contacts/comment, no number, name label or assignment; fit Telegram', () => {
   const r = { id: '7654321', executor_id: 45, created_at: '2026-12-11T12:00:00Z', title: 'Р'.repeat(200),
     client_name: 'К'.repeat(200), client_username: 'A'.repeat(32), client_phone: '+79991234567',
     client_email: 'x'.repeat(64) + '@' + 'a'.repeat(63) + '.' + 'b'.repeat(63) + '.' + 'c'.repeat(61),
-    client_comment: '🛠'.repeat(1500) };
+    client_comment: '🛠'.repeat(3000) };
   for (const executor of [45, null]) {
     r.executor_id = executor;
     const card = view.requestCard(r), saved = view.success(r);
-    assert.equal(saved.text, 'Запрос создан. В ближайшее время наш исполнитель с вами свяжется\n\n' + card.text);
+    assert.equal(saved.text, 'Мы получили ваш запрос. В ближайшее время исполнитель свяжется с вами\n\n' + card.text);
     assert.deepEqual(saved.reply_markup, card.reply_markup);
     for (const message of [card, saved]) {
-      assert.ok(message.text.length <= 4096);
+      assert.ok([...message.text].length <= 4096);
+      assert.equal(replyMessage({ recipient_chat_id: 1, payload: { v: 1, type: 'client_reply', ...message } }).text, message.text);
       assert.doesNotMatch(message.text, /7654321|№|Имя:|Исполнитель|Заявк/);
       assert.match(message.text, /Клиент:/);
       for (const field of ['client_username', 'client_phone', 'client_email', 'client_comment']) assert.ok(message.text.includes(r[field]));

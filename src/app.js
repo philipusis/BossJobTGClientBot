@@ -1,6 +1,6 @@
 import { performance } from 'node:perf_hooks';
 import { acquireLeadership } from './db.js';
-import { ensureSchema } from './schema.js';
+import { checkSchema } from './schema.js';
 import { Handlers } from './handlers.js';
 import { Poller } from './polling.js';
 import { recover, claimUpdate, processUpdate, failUpdate } from './queues.js';
@@ -31,7 +31,7 @@ export async function run({ db, api, settings, signal, onReady = () => {} }) {
   logger.info('starting');
   try {
     if (stop.signal.aborted) { if (fatal) throw fatal; return; }
-    await ensureSchema(db);
+    await checkSchema(db);
     const me = await startupCall('getMe');
     if (stop.signal.aborted) { if (fatal) throw fatal; return; }
     if (!me?.is_bot || !Number.isSafeInteger(me.id) || me.id <= 0 ||

@@ -33,7 +33,7 @@ export async function chooseExecutor(tx, serviceId) {
   // Admin writes lock executors before services. Keep that order, including
   // when multiple candidates are present; do not hold a service while waiting
   // for another executor. Re-read eligibility in a fresh READ COMMITTED query.
-  const { rows: candidates } = await tx.query(`SELECT e.id FROM executors e WHERE e.active
+  const { rows: candidates } = await tx.query(`SELECT e.id FROM executors e WHERE e.active AND e.telegram_user_id IS NOT NULL
     AND EXISTS(SELECT FROM executor_services es WHERE es.executor_id=e.id AND es.service_id=$1)
     ORDER BY e.id FOR SHARE OF e`, [serviceId]);
   const { rows: [service] } = await tx.query('SELECT id FROM services WHERE id=$1 AND active FOR SHARE', [serviceId]);

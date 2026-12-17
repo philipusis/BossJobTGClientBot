@@ -5,9 +5,8 @@ import { readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { localDatabase } from './local-db.js';
-import { schemaSnapshot, schemaDifferences } from './schema-snapshot.js';
+import { schemaSnapshot } from './schema-snapshot.js';
 import { createDatabase, transaction, acquireLeadership } from '../src/db.js';
-import { ensureSchema } from '../src/schema.js';
 import { createRequest, previousRequest, checkLimits, ownRequest } from '../src/requests.js';
 import { Handlers } from '../src/handlers.js';
 import * as queues from '../src/queues.js';
@@ -43,6 +42,14 @@ async function history(db, service, { who = user.id, at, executorId = null } = {
     VALUES($1,COALESCE($2::timestamptz,clock_timestamp()),$3,$4,'История','test@example.invalid',$5) RETURNING *`, [randomUUID(), at, service, who, executorId])).rows[0];
 }
 const submit = (f, d, who = user, s = settings(f)) => transaction(f.db, tx => createRequest(tx, who, d, s));
+test('pre-admitted executor becomes eligible after accepting the invitation', async t => {
+  const f = await fixture(t);
+  const { service, ids: [id] } = await seed(f.db, { executors: 1 });
+  await f.db.query('UPDATE executors SET telegram_user_id=NULL WHERE id=$1', [id]);
+  assert.equal((await submit(f, draft(service))).request.executor_id, null);
+  await f.db.query('UPDATE executors SET telegram_user_id=600000001 WHERE id=$1', [id]);
+  assert.equal((await submit(f, draft(service), { id: user.id + 1 })).request.executor_id, id);
+});
 function dialog(f, { who = user, handlers = new Handlers({ botId, settings: settings(f) }), start = 1 } = {}) {
   let next = start;
   const send = async (input, { callback = false, chatType = 'private', sender = who, beforeCommit } = {}) => {
@@ -58,11 +65,11 @@ function dialog(f, { who = user, handlers = new Handlers({ botId, settings: sett
     return (await f.db.query('SELECT payload FROM notifications WHERE bot_id=$1 AND event_key LIKE $2 ORDER BY id', [botId, `${botId}:${sender.id}:client-reply:${updateId}:%`])).rows.map(r => r.payload);
   };
   return { send, handlers, getDraft: () => handlers.drafts.get(`${botId}:${who.id}:${who.id}:request`),
-    async preview(service) {
-      await send(`pick:${service}`, { callback: true }); await send('Тестовое имя');
-      await send(`c:${this.getDraft().revision}:username`, { callback: true });
-      await send(`c:${this.getDraft().revision}:done`, { callback: true });
-      await send(`comment:${this.getDraft().revision}:skip`, { callback: true }); return this.getDraft();
+    async reachComment(service) {
+      await send(`pick:${service}`, { callback: true });
+      await send('Тестовое имя');
+      assert.equal(this.getDraft().stage, 'comment');
+      return this.getDraft();
     }
   };
 }
@@ -207,19 +214,16 @@ test('assignment locks prevent concurrent disable/unlink until commit; old reque
   await sleep(40); assert.equal(disabled, false); unlock(); await creating; await changing;
   assert.equal((await ownRequest(f.db, inserted.request.id, user.id)).executor_id, ids[0]);
 });
-test('dialog preview, correction, stable key, own/foreign contact and cancellation', async t => {
-  const f = await fixture(t), { service } = await seed(f.db), d = dialog(f);
+test('phone contact ownership and cancellation before submission', async t => {
+  const f = await fixture(t), { service } = await seed(f.db), d = dialog(f, { who: { id: user.id } });
   await d.send(`pick:${service}`, { callback: true }); await d.send('Имя');
   await d.send(`c:${d.getDraft().revision}:phone`, { callback: true });
-  let messages = await d.send({ contact: { user_id: 999, phone_number: '+79991234567' } }); assert.match(messages[0].text, /Чужой/);
-  messages = await d.send({ contact: { user_id: user.id, phone_number: '+79991234567' } }); assert.match(messages.at(-1).text, /Телефон:/);
-  await d.send(`c:${d.getDraft().revision}:done`, { callback: true });
-  await d.send(`comment:${d.getDraft().revision}:skip`, { callback: true });
-  const key = d.getDraft().submissionKey, oldRevision = d.getDraft().revision;
-  await d.send(`d:${oldRevision}:edit`, { callback: true });
-  await d.send(`d:${d.getDraft().revision}:name`, { callback: true }); await d.send('Исправленное имя');
-  assert.equal(d.getDraft().submissionKey, key); assert.equal(d.getDraft().name, 'Исправленное имя');
-  messages = await d.send(`save:${key}:${oldRevision}`, { callback: true }); assert.match(messages[0].text, /устарело/);
+  const invalid = await d.send({ contact: { user_id: 999, phone_number: '+79991234567' } });
+  assert.match(invalid[0].text, /Чужой/);
+  const messages = await d.send({ contact: { user_id: user.id, phone_number: '+79991234567' } });
+  assert.equal(messages[0].reply_markup.remove_keyboard, true);
+  assert.match(messages.at(-1).text, /комментарий/);
+  assert.deepEqual(d.getDraft().contacts, { phone: '+79991234567' });
   await d.send(`d:${d.getDraft().revision}:cancel`, { callback: true });
   assert.equal(await count(f.db, 'requests'), 0);
   assert.equal((await f.db.query('SELECT count(*) AS n FROM notifications WHERE bot_id=$1', [adminBotId])).rows[0].n, '0');
@@ -227,26 +231,25 @@ test('dialog preview, correction, stable key, own/foreign contact and cancellati
 });
 test('dialog Telegram without username, email validation and single contact', async t => {
   const f = await fixture(t), { service } = await seed(f.db), d = dialog(f, { who: { id: user.id } });
-  await d.send(`pick:${service}`, { callback: true }); await d.send('Имя');
-  let messages = await d.send(`c:${d.getDraft().revision}:username`, { callback: true }); assert.match(messages[0].text, /телефон или email/);
+  await d.send(`pick:${service}`, { callback: true });
+  const [contacts] = await d.send('Имя');
+  assert.deepEqual(contacts.reply_markup.inline_keyboard.flat().map(b => b.text), ['Телефон', 'Email', '❌ Отмена']);
   await d.send(`c:${d.getDraft().revision}:email`, { callback: true });
-  messages = await d.send('invalid'); assert.match(messages[0].text, /корректный email/);
-  await d.send('client@example.com');
-  await d.send(`c:${d.getDraft().revision}:done`, { callback: true });
-  await d.send(`comment:${d.getDraft().revision}:skip`, { callback: true }); const p = d.getDraft();
-  await d.send(`save:${p.submissionKey}:${p.revision}`, { callback: true });
+  const messages = await d.send('invalid'); assert.match(messages[0].text, /корректный email/);
+  const [comment] = await d.send('client@example.com');
+  await d.send(comment.reply_markup.inline_keyboard[0][0].callback_data, { callback: true });
   const r = (await f.db.query('SELECT * FROM requests')).rows[0];
   assert.equal(r.client_email, 'client@example.com'); assert.equal(r.client_username, null); assert.equal(r.client_phone, null);
 });
 test('commit loss, repeated callback after restart, foreign key protection and own cards', async t => {
-  const f = await fixture(t), { service } = await seed(f.db), d = dialog(f), p = await d.preview(service);
+  const f = await fixture(t), { service } = await seed(f.db), d = dialog(f), p = await d.reachComment(service);
   const save = `save:${p.submissionKey}:${p.revision}`;
   await d.send(save, { callback: true });
   const r = (await f.db.query('SELECT * FROM requests')).rows[0];
   // Simulate user never receiving the outbox response, then process same key
   // from a brand new process with no draft and a different update ID.
   const restarted = dialog(f, { start: 100 });
-  let messages = await restarted.send(save, { callback: true }); assert.match(messages[0].text, /Запрос создан\. В ближайшее время наш исполнитель с вами свяжется/); assert.match(messages[0].text, /Клиент: Тестовое имя/);
+  let messages = await restarted.send(save, { callback: true }); assert.match(messages[0].text, /Мы получили ваш запрос\. В ближайшее время исполнитель свяжется с вами/); assert.match(messages[0].text, /Клиент: Тестовое имя/);
   messages = await restarted.send(save, { callback: true, sender: { id: 999 } }); assert.match(messages[0].text, /Кнопка недоступна/); assert.ok(!messages[0].text.includes('Тестовое имя'));
   messages = await restarted.send(`request:${r.id}`, { callback: true, sender: { id: 999 } }); assert.ok(!JSON.stringify(messages).includes('Client_test'));
   assert.equal(await count(f.db, 'requests'), 1);
@@ -259,15 +262,15 @@ test('draft expiry/restart, chat isolation, help/start and group callbacks', asy
   const handlers = new Handlers({ botId, settings: settings(f), now: () => now }), d = dialog(f, { handlers });
   assert.match((await d.send('/help'))[0].text, /Выберите/);
   assert.equal((await d.send('menu', { callback: true, chatType: 'group' })).length, 0);
-  const p = await d.preview(service); now += settings(f).draftTtl + 1;
+  const p = await d.reachComment(service); now += settings(f).draftTtl + 1;
   assert.match((await d.send(`save:${p.submissionKey}:${p.revision}`, { callback: true }))[0].text, /устарело/);
   const restarted = dialog(f, { start: 100 });
   assert.match((await restarted.send(`save:${p.submissionKey}:${p.revision}`, { callback: true }))[0].text, /устарело/);
   assert.equal(await count(f.db, 'requests'), 0);
-  assert.match((await d.send('/start'))[1].text, /Главное меню/);
+  assert.equal((await d.send('/start'))[0].text, 'Чем мы можем вам помочь?');
 });
 test('memory changes only after commit; rolled-back confirmation remains retryable', async t => {
-  const f = await fixture(t), { service } = await seed(f.db), d = dialog(f), p = await d.preview(service);
+  const f = await fixture(t), { service } = await seed(f.db), d = dialog(f), p = await d.reachComment(service);
   const save = `save:${p.submissionKey}:${p.revision}`;
   await assert.rejects(d.send(save, { callback: true, beforeCommit: () => { throw new Error('forced rollback'); } }));
   assert.equal(d.getDraft().submissionKey, p.submissionKey); assert.equal(await count(f.db, 'requests'), 0);
@@ -283,7 +286,10 @@ test('active catalog, empty and stale pages, descriptions; own request paginatio
   for (let i = 0; i < 10; i++) await f.db.query("INSERT INTO services(title) VALUES('Работа')");
   const page = (await d.send('catalog:0', { callback: true })).at(-1);
   assert.ok(!JSON.stringify(page).includes('Скрытая')); assert.ok(JSON.stringify(page).includes('Далее'));
-  assert.match((await d.send('catalog:999', { callback: true })).at(-1).text, /страница 2/);
+  const lastPage = (await d.send('catalog:999', { callback: true })).at(-1);
+  assert.equal(lastPage.text, 'Чем мы можем вам помочь?');
+  assert.ok(lastPage.reply_markup.inline_keyboard.flat().some(b => b.callback_data === 'catalog:0'));
+  assert.doesNotMatch(JSON.stringify(lastPage), /Обновить|Главное меню/);
   assert.match((await d.send(`service:${service}`, { callback: true }))[0].text, /Описание/);
   for (let i = 0; i < 10; i++) await history(f.db, service);
   await history(f.db, service, { who: 999 });
@@ -334,53 +340,30 @@ test('outbox retry_after survives restart, permanent failure, fencing and foreig
   assert.equal((await f.db.query('SELECT telegram_message_id FROM notifications WHERE bot_id=$1', [botId])).rows[0].telegram_message_id, '88');
   assert.equal((await f.db.query('SELECT status FROM notifications WHERE bot_id=$1', [adminBotId])).rows[0].status, 'sending');
 });
-test('empty schema initializes atomically; ready uses one query and preserves data', async t => {
-  const f = await fixture(t, { empty: true }); const before = f.db.metrics.queries;
-  assert.equal(await ensureSchema(f.db), true); assert.equal(f.db.metrics.queries - before, 6);
-  const { service } = await seed(f.db); const n = f.db.metrics.queries;
-  assert.equal(await ensureSchema(f.db), false); assert.equal(f.db.metrics.queries - n, 1);
-  assert.equal((await f.db.query('SELECT id FROM services')).rows[0].id, service);
-});
-test('concurrent initialization uses same advisory key and rechecks under lock', async t => {
-  const f = await fixture(t, { empty: true });
-  const results = await Promise.all([ensureSchema(f.db), ensureSchema(f.db), ensureSchema(f.db)]);
-  assert.equal(results.filter(Boolean).length, 1);
-  assert.equal(await count(f.db, 'services'), 0);
-});
-test('failed DDL fully rolls back; partial and occupied schemas rejected', async t => {
-  const f = await fixture(t, { empty: true });
-  await assert.rejects(ensureSchema(f.db, { readSql: () => 'CREATE TABLE public.fail_test(id int); SELECT 1/0;' }));
-  assert.equal((await f.db.query("SELECT to_regclass('fail_test') AS t")).rows[0].t, null);
-  for (const ddl of ['CREATE TABLE services(id integer)', 'CREATE SEQUENCE alien', 'CREATE VIEW alien AS SELECT 1 AS n', "CREATE FUNCTION alien() RETURNS integer LANGUAGE sql AS 'SELECT 1'", "CREATE TYPE alien AS ENUM('a')"]) {
-    await f.db.query(ddl); await assert.rejects(ensureSchema(f.db), e => e.code === 'SCHEMA_INCOMPLETE');
-    const type = ddl.split(' ')[1]; await f.db.query(`DROP ${type} ${type === 'TABLE' ? 'services' : type === 'FUNCTION' ? 'alien()' : 'alien'}`);
-  }
-});
 test('session lock excludes second receiver and becomes available on close', async t => {
   const f = await fixture(t);
   const first = await acquireLeadership(f.db, botId, () => {});
   await assert.rejects(acquireLeadership(f.db, botId, () => {}), e => e.code === 'ALREADY_RUNNING');
   first.close(); const next = await acquireLeadership(f.db, botId, () => {}); next.close();
 });
-test('ready SQL network calls: ready 2, empty/migration 7; no artificial delay or offset', async t => {
-  for (const state of ['ready', 'empty', 'legacy', 'subscriptions', 'both_migrations', 'executor_subscriptions']) {
-    const f = await localDatabase({ empty: state !== 'ready' }); let ready;
+test('startup checks the schema before Telegram and leaves empty or outdated schemas untouched', async () => {
+  for (const state of ['ready', 'empty', 'legacy']) {
+    const f = await localDatabase({ empty: state === 'empty' });
     try {
-      if (state === 'legacy') await legacySchema(f);
-      if (state === 'both_migrations') await legacySchema(f);
-      if (['subscriptions', 'executor_subscriptions'].includes(state)) await ensureSchema(f.db);
-      if (state === 'executor_subscriptions') await f.db.query('ALTER TABLE admins DROP COLUMN notify_executor_registrations');
-      if (['subscriptions', 'both_migrations', 'executor_subscriptions'].includes(state)) await f.db.query('ALTER TABLE admins DROP COLUMN notify_new_requests');
-      const stop = new AbortController(); const methods = [];
-      const api = { async call(method, params) {
-        methods.push(method);
-        if (method === 'getMe') return { id: Number(botId), is_bot: true };
-        assert.equal(method, 'deleteWebhook'); assert.deepEqual(params, { drop_pending_updates: false }); return true;
-      } };
-      await run({ db: f.db, api, settings: settings(f), signal: stop.signal, onReady(value) { ready = value; stop.abort(); } });
-      assert.equal(ready.queries, state === 'ready' ? 2 : 7);
-      assert.deepEqual(methods, ['getMe', 'deleteWebhook']);
-      t.diagnostic(`${state}: ${ready.queries} SQL calls, ${ready.duration_ms.toFixed(1)} ms`);
+      if (state === 'legacy') await f.db.query('ALTER TABLE requests DROP COLUMN client_comment');
+      const before = await schemaSnapshot(f.db, f.schema);
+      const stop = new AbortController(), methods = [];
+      const api = { async call(method) { methods.push(method); return method === 'getMe' ? { id: Number(botId), is_bot: true } : true; } };
+      const start = run({ db: f.db, api, settings: settings(f), signal: stop.signal, onReady() { stop.abort(); } });
+      if (state === 'ready') {
+        await start;
+        assert.deepEqual(methods, ['getMe', 'deleteWebhook']);
+      } else {
+        await assert.rejects(start, { code: 'SCHEMA_INCOMPLETE' });
+        assert.deepEqual(methods, []);
+      }
+      const inspect = createDatabase({ ...f.settings.db, options: f.options });
+      try { assert.deepEqual(await schemaSnapshot(inspect, f.schema), before); } finally { await inspect.end(); }
     } finally { await f.close({ ended: true }); }
   }
 });
@@ -423,7 +406,7 @@ test('real child SIGTERM saves already received batch, waits for commit and rele
 });
 test('canonical schema constraints verified in isolated schema', async t => {
   const f = await fixture(t);
-  const sql = readFileSync(new URL('../sql/verify.sql', import.meta.url), 'utf8')
+  const sql = readFileSync(new URL('./verify.sql', import.meta.url), 'utf8')
     .replaceAll('public.', `"${f.schema}".`).replace("table_schema = 'public'", `table_schema = '${f.schema}'`);
   await f.db.query(sql);
   assert.equal(await count(f.db, 'requests'), 0);
@@ -439,78 +422,53 @@ test('all contacts and optional comment survive atomic creation/replay; database
   assert.equal(again.request.id, first.request.id); assert.equal(again.request.client_comment, first.request.client_comment);
   assert.equal(await count(f.db, 'notifications'), 1);
   await assert.rejects(f.db.query('UPDATE requests SET client_username=NULL,client_phone=NULL,client_email=NULL'), e => e.code === '23514');
-  await assert.rejects(f.db.query('UPDATE requests SET client_comment=$1', ['x'.repeat(1501)]), e => e.code === '23514');
+  await assert.rejects(f.db.query('UPDATE requests SET client_comment=$1', ['x'.repeat(3001)]), e => e.code === '23514');
   await assert.rejects(f.db.query("UPDATE requests SET client_comment=' '"), e => e.code === '23514');
   assert.equal((await ownRequest(f.db, first.request.id, user.id)).client_comment, first.request.client_comment);
 });
-test('dialog adds/removes contacts, edits/skips comment, saves same card and rejects stale username', async t => {
+test('typed comment submits immediately with the current username and opens the catalog again', async t => {
   const f = await fixture(t), { service } = await seed(f.db), d = dialog(f);
-  const click = value => d.send(value, { callback: true });
-  await click(`pick:${service}`); await d.send('Иван');
-  assert.match((await click(`c:${d.getDraft().revision}:done`))[0].text, /хотя бы один/);
-  await click(`c:${d.getDraft().revision}:username`);
-  await click(`c:${d.getDraft().revision}:phone`); await d.send('+7 (999) 123-45-67');
-  await click(`c:${d.getDraft().revision}:email`); await d.send('client@example.com');
-  assert.equal(Object.keys(d.getDraft().contacts).length, 3);
-  await click(`remove:${d.getDraft().revision}:email`);
-  assert.deepEqual(d.getDraft().contacts, { username: user.username, phone: '+79991234567' });
-  await click(`c:${d.getDraft().revision}:email`); await d.send('new@example.com');
-  await click(`c:${d.getDraft().revision}:done`);
-  assert.match((await d.send('x'.repeat(1501)))[0].text, /1500/);
-  assert.equal(d.getDraft().stage, 'comment');
-  await d.send('Первый комментарий');
-  const key = d.getDraft().submissionKey;
-  await click(`d:${d.getDraft().revision}:edit`); await click(`d:${d.getDraft().revision}:comment`);
-  await click(`comment:${d.getDraft().revision}:skip`);
-  assert.equal(d.getDraft().comment, null); assert.equal(d.getDraft().submissionKey, key);
-  await click(`d:${d.getDraft().revision}:edit`); await click(`d:${d.getDraft().revision}:comment`);
-  const preview = (await d.send('Нужен ремонт\nПосле 18:00'))[0];
-  assert.match(preview.text, /Telegram: @Client_test/); assert.match(preview.text, /Email: new@example.com/);
-  const p = d.getDraft(), save = `save:${p.submissionKey}:${p.revision}`;
-  assert.match((await d.send(save, { callback: true, sender: { id: user.id, username: 'Changed' } }))[0].text, /username изменился/);
-  assert.equal(await count(f.db, 'requests'), 0); assert.equal(d.getDraft().submissionKey, key);
-  const saved = (await click(save))[0];
-  const r = (await f.db.query('SELECT * FROM requests')).rows[0];
-  const opened = (await click(`request:${r.id}`))[0];
-  assert.equal(saved.text, 'Запрос создан. В ближайшее время наш исполнитель с вами свяжется\n\n' + opened.text);
-  assert.deepEqual(saved.reply_markup, opened.reply_markup);
-  assert.doesNotMatch(opened.text, /№|Имя:|Исполнитель/);
-  assert.match(opened.text, /Комментарий: Нужен ремонт\nПосле 18:00/);
-  assert.equal(r.client_email, 'new@example.com');
+  await d.reachComment(service);
+  assert.match((await d.send('x'.repeat(3001)))[0].text, /3000/);
+  const comment = '🔧'.repeat(3000);
+  const [saved] = await d.send(comment, { sender: { id: user.id, username: 'Changed' } });
+  assert.match(saved.text, /^Мы получили ваш запрос\. В ближайшее время исполнитель свяжется с вами/);
+  assert.deepEqual(saved.reply_markup.inline_keyboard.flat().map(b => b.text), ['Создать ещё один запрос']);
+  const { rows: [r] } = await f.db.query('SELECT * FROM requests');
+  assert.equal(r.client_username, 'Changed');
+  assert.equal(r.client_comment, comment);
+  assert.ok(saved.text.endsWith(comment));
+  assert.equal(d.getDraft(), undefined);
+  const [catalog] = await d.send(saved.reply_markup.inline_keyboard[0][0].callback_data, { callback: true });
+  assert.equal(catalog.text, 'Чем мы можем вам помочь?');
 });
-async function legacySchema(f, { subscriptions = true } = {}) {
-  let sql = readFileSync(new URL('../sql/001_initial.sql', import.meta.url), 'utf8')
-    .replace('    client_comment text,\n', '')
-    .replace(/    CONSTRAINT requests_comment_length CHECK \([\s\S]*?\),\n/, '')
-    .replace('requests_at_least_one_contact', 'requests_one_contact').replace('num_nonnulls(client_username, client_email, client_phone) >= 1', 'num_nonnulls(client_username, client_email, client_phone) = 1')
-    .replaceAll('public.', `"${f.schema}".`);
-  if (!subscriptions) sql = sql.replace('    active boolean NOT NULL DEFAULT true,\n    notify_new_requests boolean NOT NULL DEFAULT false,\n    notify_executor_registrations boolean NOT NULL DEFAULT false\n', '    active boolean NOT NULL DEFAULT true\n');
-  await f.db.query(sql);
-  const cols = await f.db.query("SELECT FROM information_schema.columns WHERE table_schema=$1 AND table_name='requests' AND column_name='client_comment'", [f.schema]);
-  assert.equal(cols.rowCount, 0);
-}
-test('legacy schema migration preserves requests/events; concurrent/repeated migration is safe', async t => {
-  const f = await fixture(t, { empty: true }); await legacySchema(f);
-  const { service } = await seed(f.db); const before = await history(f.db, service);
-  await queues.enqueueReply(f.db, botId, user.id, 'legacy', { text: 'История' });
-  const events = (await f.db.query('SELECT * FROM notifications')).rows;
-  const outcomes = await Promise.all([ensureSchema(f.db), ensureSchema(f.db), ensureSchema(f.db)]);
-  assert.equal(outcomes.filter(Boolean).length, 1);
-  assert.deepEqual((await f.db.query('SELECT * FROM requests')).rows, [{ ...before, client_comment: null }]);
-  assert.deepEqual((await f.db.query('SELECT * FROM notifications')).rows, events);
-  const n = f.db.metrics.queries; assert.equal(await ensureSchema(f.db), false);
-  assert.equal(f.db.metrics.queries - n, 1);
-  await f.db.query('UPDATE requests SET client_phone=$1,client_comment=$2', ['+79991234567', 'Комментарий']);
+test('a rate-limited typed comment is retained for retry after the cooldown', async t => {
+  const f = await fixture(t), { service } = await seed(f.db), d = dialog(f);
+  const recent = await history(f.db, service);
+  await d.reachComment(service);
+  const [limited] = await d.send('После обеда');
+  const retry = limited.reply_markup.inline_keyboard[0][0];
+  assert.equal(retry.text, 'Повторить отправку');
+  assert.equal(await count(f.db, 'requests'), 1);
+  await f.db.query("UPDATE requests SET created_at=now()-interval '2 days' WHERE id=$1", [recent.id]);
+  const [saved] = await d.send(retry.callback_data, { callback: true });
+  assert.match(saved.text, /Комментарий: После обеда/);
+  await d.send(retry.callback_data, { callback: true });
+  assert.equal(await count(f.db, 'requests'), 2);
 });
-test('failed legacy migration rolls back column/constraint and data; retry succeeds', async t => {
-  const f = await fixture(t, { empty: true }); await legacySchema(f);
-  const { service } = await seed(f.db); const before = await history(f.db, service);
-  await assert.rejects(ensureSchema(f.db, { readMigration: () => readFileSync(new URL('../sql/002_request_details.sql', import.meta.url), 'utf8').replace('COMMIT;', 'SELECT 1/0;\nCOMMIT;') }));
-  assert.deepEqual((await f.db.query('SELECT * FROM requests')).rows, [before]);
-  await assert.rejects(f.db.query("UPDATE requests SET client_phone='+79991234567'"), e => e.code === '23514');
-  assert.equal(await ensureSchema(f.db), true);
+test('username disappears at submission: collect a fallback contact and retain the comment', async t => {
+  const f = await fixture(t), { service } = await seed(f.db), d = dialog(f);
+  await d.reachComment(service);
+  const sender = { id: user.id };
+  const [contacts] = await d.send('Вечером', { sender });
+  assert.match(contacts.text, /телефон или email/);
+  await d.send(`c:${d.getDraft().revision}:email`, { callback: true, sender });
+  await d.send('mail@example.com', { sender });
+  const { rows: [r] } = await f.db.query('SELECT * FROM requests');
+  assert.equal(r.client_username, null);
+  assert.equal(r.client_email, 'mail@example.com');
+  assert.equal(r.client_comment, 'Вечером');
 });
-
 test('assigned request enqueues exactly one executor event and admin event, repeats preserve both; client never sends them', async t => {
   const f = await fixture(t), { service, ids } = await seed(f.db, { executors: 1 });
   const d = { ...draft(service), comment: 'Вечером', contacts: { username: user.username, phone: '+79991234567', email: 'all@example.com' } };
@@ -576,45 +534,33 @@ test('disabled limits allow concurrent requests beyond all four quotas; events a
   await assert.rejects(submit(f, draft(service), user, disabled), /недоступен/);
 });
 
-test('creation skips the catalog for one active service, saves that service; empty/multiple catalogs remain selectable', async t => {
+test('start opens catalog, selecting a job skips only blank descriptions', async t => {
   const f = await fixture(t), d = dialog(f);
-  assert.match((await d.send('catalog:0', { callback: true })).at(-1).text, /нет/);
-  assert.equal(d.getDraft(), undefined);
+  assert.match((await d.send('/start'))[0].text, /нет/);
   const { service } = await seed(f.db);
-  let messages = await d.send('catalog:0', { callback: true });
-  assert.equal(messages.at(-1).text, 'Как к вам обращаться?');
-  assert.equal(d.getDraft().serviceId, service); assert.equal(d.getDraft().stage, 'name');
-  assert.equal(await count(f.db, 'requests'), 0);
-  await f.db.query("INSERT INTO services(title,active) VALUES('Архивная',false)");
-  messages = await d.send('catalog:999', { callback: true });
-  assert.equal(messages.at(-1).text, 'Как к вам обращаться?');
-  assert.equal(d.getDraft().serviceId, service);
-  await d.send('Клиент');
-  await d.send(`c:${d.getDraft().revision}:username`, { callback: true });
-  await d.send(`c:${d.getDraft().revision}:done`, { callback: true });
-  messages = await d.send(`comment:${d.getDraft().revision}:skip`, { callback: true });
-  assert.match(messages[0].text, /Вид работ: Услуга/);
-  const p = d.getDraft();
-  await d.send(`save:${p.submissionKey}:${p.revision}`, { callback: true });
-  assert.equal((await f.db.query('SELECT service_id FROM requests')).rows[0].service_id, service);
-  await f.db.query("INSERT INTO services(title) VALUES('Вторая')");
-  messages = await d.send('catalog:0', { callback: true });
-  assert.match(messages.at(-1).text, /Выберите вид работ/);
-  assert.equal(messages.at(-1).reply_markup.inline_keyboard.filter(row => row[0].callback_data.startsWith('service:')).length, 2);
-  assert.equal(d.getDraft(), undefined);
+  const [catalog] = await d.send('/start');
+  assert.equal(catalog.text, 'Чем мы можем вам помочь?');
+  const select = catalog.reply_markup.inline_keyboard[0][0].callback_data;
+  assert.equal(select, `service:${service}`);
+  const [details] = await d.send(select, { callback: true });
+  assert.match(details.text, /Описание/);
+  const [name] = await d.send(details.reply_markup.inline_keyboard[0][0].callback_data, { callback: true });
+  assert.equal(name.text, 'Как к вам обращаться?');
+  for (const description of ['', '   ']) {
+    await f.db.query('UPDATE services SET description=$1 WHERE id=$2', [description, service]);
+    assert.equal((await d.send(select, { callback: true }))[0].text, name.text);
+    assert.equal(d.getDraft().serviceId, service);
+  }
 });
-test('automatic service selection respects commit and revalidates service availability on save', async t => {
+test('service selection respects commit and revalidates availability when skipping the comment', async t => {
   const f = await fixture(t), { service } = await seed(f.db), d = dialog(f);
-  await assert.rejects(d.send('catalog:0', { callback: true, beforeCommit: () => { throw new Error('forced rollback'); } }));
+  await assert.rejects(d.send(`pick:${service}`, { callback: true, beforeCommit: () => { throw new Error('forced rollback'); } }));
   assert.equal(d.getDraft(), undefined);
   const row = (await f.db.query("SELECT * FROM telegram_updates WHERE status='processing'")).rows[0];
   await queues.processUpdate(f.db, row, (tx, update) => d.handlers.handle(tx, update));
   assert.equal(d.getDraft().serviceId, service);
-  await d.send('Клиент');
-  await d.send(`c:${d.getDraft().revision}:username`, { callback: true });
-  await d.send(`c:${d.getDraft().revision}:done`, { callback: true });
-  await d.send(`comment:${d.getDraft().revision}:skip`, { callback: true });
-  const p = d.getDraft(), save = `save:${p.submissionKey}:${p.revision}`;
+  const [comment] = await d.send('Клиент');
+  const save = comment.reply_markup.inline_keyboard[0][0].callback_data;
   await f.db.query('UPDATE services SET active=false WHERE id=$1', [service]);
   assert.match((await d.send(save, { callback: true }))[0].text, /недоступен/);
   await f.db.query('DELETE FROM services WHERE id=$1', [service]);
@@ -660,56 +606,4 @@ test('creation waits for concurrent unsubscribe and rechecks the flag after the 
     assert.ok((await pending).request);
     assert.equal(await count(f.db, 'notifications'), 0);
   } finally { await connection.query('ROLLBACK'); connection.release(); }
-});
-test('subscription migration defaults to false, preserves rows and rolls back on failure', async t => {
-  const f = await fixture(t), { service } = await seed(f.db);
-  await history(f.db, service);
-  const before = (await f.db.query('SELECT * FROM requests')).rows;
-  await f.db.query('ALTER TABLE admins DROP COLUMN notify_new_requests');
-  const sql = readFileSync(new URL('../sql/003_admin_request_subscriptions.sql', import.meta.url), 'utf8');
-  await assert.rejects(ensureSchema(f.db, { readSubscriptionsMigration: () => sql.replace('COMMIT;', 'SELECT 1/0;\nCOMMIT;') }));
-  assert.equal((await f.db.query("SELECT FROM information_schema.columns WHERE table_schema=$1 AND table_name='admins' AND column_name='notify_new_requests'", [f.schema])).rowCount, 0);
-  const results = await Promise.all([ensureSchema(f.db), ensureSchema(f.db)]);
-  assert.deepEqual(results.sort(), [false, true]);
-  assert.equal((await f.db.query('SELECT notify_new_requests FROM admins')).rows[0].notify_new_requests, false);
-  assert.deepEqual((await f.db.query('SELECT * FROM requests')).rows, before);
-  await f.db.query('UPDATE admins SET notify_new_requests=true');
-  assert.equal(await ensureSchema(f.db), false);
-  assert.equal((await f.db.query('SELECT notify_new_requests FROM admins')).rows[0].notify_new_requests, true);
-});
-
-test('full catalog parity: fresh initialization equals manual and automatic migrations, including column order', async t => {
-  const fresh = await fixture(t);
-  const expected = await schemaSnapshot(fresh.db, fresh.schema);
-  assert.equal(expected.tables.length, 8);
-  assert.equal(expected.columns.length, 63);
-  assert.equal(expected.constraints.length, 45);
-  assert.equal(expected.indexes.length, 26);
-  assert.equal(expected.sequences.length, 6);
-  for (const mode of ['manual', 'automatic']) {
-    const old = await fixture(t, { empty: true });
-    await legacySchema(old, { subscriptions: false });
-    const service = (await old.db.query("INSERT INTO services(title) VALUES('Preserved') RETURNING id")).rows[0].id;
-    await old.db.query("INSERT INTO admins(telegram_user_id,name) VALUES(800009001,'Preserved')");
-    const request = await history(old.db, service);
-    const migrate = async () => {
-      if (mode === 'automatic') return ensureSchema(old.db);
-      for (const name of ['002_request_details.sql', '003_admin_request_subscriptions.sql', '004_executor_registration_subscriptions.sql']) {
-        await old.db.query(readFileSync(new URL('../sql/'+name, import.meta.url), 'utf8').replaceAll('public.', `"${old.schema}".`));
-      }
-    };
-    await migrate();
-    assert.deepEqual(await schemaSnapshot(old.db, old.schema), expected, mode);
-    assert.deepEqual((await old.db.query('SELECT * FROM requests')).rows, [{ ...request, client_comment: null }]);
-    assert.equal((await old.db.query('SELECT notify_new_requests FROM admins')).rows[0].notify_new_requests, false);
-    await old.db.query('UPDATE admins SET notify_new_requests=true');
-    await migrate();
-    assert.deepEqual(await schemaSnapshot(old.db, old.schema), expected, mode+' repeated');
-    assert.equal((await old.db.query('SELECT notify_new_requests FROM admins')).rows[0].notify_new_requests, true);
-  }
-  // Ensure the comparison detects definition drift, not just names/counts.
-  await fresh.db.query('ALTER TABLE admins ALTER COLUMN notify_new_requests SET DEFAULT true');
-  assert.deepEqual(schemaDifferences(expected, await schemaSnapshot(fresh.db, fresh.schema)), ['columns']);
-  await fresh.db.query('DROP INDEX requests_executor_idx');
-  assert.deepEqual(schemaDifferences(expected, await schemaSnapshot(fresh.db, fresh.schema)).sort(), ['columns', 'indexes']);
 });

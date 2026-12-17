@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { isIP } from 'node:net';
 import { config, loadLocalEnv } from '../src/config.js';
 import { createDatabase } from '../src/db.js';
-import { ensureSchema } from '../src/schema.js';
+import { readFileSync } from 'node:fs';
 
 export function localSettings() {
   const env = loadLocalEnv();
@@ -30,7 +30,7 @@ export async function localDatabase({ empty = false } = {}) {
   try {
     await verifyWindows(owner);
     await owner.query(`CREATE SCHEMA ${schema}`); created = true;
-    if (!empty) await ensureSchema(db);
+    if (!empty) await db.query(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8').replaceAll('public.', `"${schema}".`));
   } catch (error) {
     if (created) await owner.query(`DROP SCHEMA ${schema} CASCADE`);
     await db.end(); await owner.end();

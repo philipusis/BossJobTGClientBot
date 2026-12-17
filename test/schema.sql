@@ -25,7 +25,7 @@ CREATE TABLE public.admins (
 
 CREATE TABLE public.executors (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY CHECK (id > 0),
-    telegram_user_id bigint NOT NULL UNIQUE CHECK (telegram_user_id > 0),
+    telegram_user_id bigint UNIQUE CHECK (telegram_user_id > 0),
     telegram_username text,
     name text NOT NULL,
     phone text,
@@ -56,7 +56,7 @@ CREATE TABLE public.requests (
         num_nonnulls(client_username, client_email, client_phone) >= 1
     ),
     CONSTRAINT requests_comment_length CHECK (
-        client_comment IS NULL OR (btrim(client_comment) <> '' AND char_length(client_comment) <= 1500)
+        client_comment IS NULL OR (btrim(client_comment) <> '' AND char_length(client_comment) <= 3000)
     ),
     CONSTRAINT requests_nonempty_contact CHECK (
         (client_username IS NULL OR btrim(client_username) <> '') AND
@@ -73,6 +73,7 @@ CREATE TABLE public.invitations (
     created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
     used_at timestamptz,
     used_by_telegram_user_id bigint CHECK (used_by_telegram_user_id > 0),
+    executor_id bigint REFERENCES public.executors(id) CHECK (executor_id IS NULL OR kind = 'executor'),
     CONSTRAINT invitations_usage_pair CHECK (
         (used_at IS NULL) = (used_by_telegram_user_id IS NULL)
     )

@@ -71,7 +71,7 @@ BEGIN
     END;
 
     BEGIN
-        UPDATE public.requests SET client_comment = repeat('x',1501) WHERE id = request_id;
+        UPDATE public.requests SET client_comment = repeat('x',3001) WHERE id = request_id;
         RAISE EXCEPTION 'Oversized comment was accepted';
     EXCEPTION WHEN check_violation THEN NULL;
     END;

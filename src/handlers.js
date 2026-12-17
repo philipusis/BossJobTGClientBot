@@ -1,10 +1,10 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { context, clientName, contact, ownContact, validatedContacts, clientComment, UserError, validId } from './input.js';
+import { context, clientName, contact, ownContact, accountUsername, clientComment, UserError, validId } from './input.js';
 import { enqueueReply } from './queues.js';
 import { createRequest, previousRequest, ownRequest } from './requests.js';
 import * as view from './views.js';
 
-const expired = 'Незавершённое действие устарело или бот был перезапущен. Начните создание запроса заново через меню.';
+const expired = 'Незавершённое действие устарело или бот был перезапущен. Начните создание запроса заново.';
 const revision = () => randomBytes(4).toString('hex');
 export class Handlers {
   constructor({ botId, settings, now = Date.now }) {
@@ -26,16 +26,31 @@ export class Handlers {
     const check = (nonce, stages) => {
       if (!draft || draft.revision !== nonce || (stages && !stages.includes(draft.stage))) throw new UserError(expired);
     };
-    const showPreview = () => {
-      validatedContacts(draft.contacts);
-      draft.submissionKey ||= randomUUID();
-      draft.stage = 'preview'; change();
-      return view.preview(draft);
+    const username = accountUsername(ctx.user.username);
+    const askComment = () => {
+      draft.stage = 'comment'; change();
+      return view.commentPrompt(draft);
     };
-    const startDraft = service => {
-      draft = { serviceId: service.id, title: service.title, contacts: {}, comment: null, stage: 'name' };
-      change();
-      return view.namePrompt(draft);
+    const submit = async () => {
+      if (draft.contacts.username) {
+        if (!username) {
+          draft.contacts = {};
+          draft.resumeSubmit = true;
+          draft.stage = 'contact'; change();
+          return view.contactPrompt(draft);
+        }
+        draft.contacts.username = username;
+      }
+      const result = await createRequest(tx, ctx.user, draft, this.settings);
+      if (result.limited) {
+        draft.stage = 'retry'; change();
+        return view.inline(`Сейчас действует ограничение на новые запросы. Повторите не раньше ${view.dateText(new Date(result.retryAt.getTime() + 1000))}. При новых запросах других клиентов время может измениться.`, [
+          [view.submitButton(draft, 'Повторить отправку')], view.cancelRow(draft)
+        ]);
+      }
+      const saved = await ownRequest(tx, result.request.id, ctx.user.id);
+      draft = null; changed = true;
+      return view.success(saved);
     };
     let messages;
     try {
@@ -43,113 +58,62 @@ export class Handlers {
       const [action, arg, value] = data.split(':');
       const text = ctx.message?.text?.trim();
       const command = text?.match(/^\/(start|help|cancel|menu)(?:@\w+)?(?:\s|$)/)?.[1];
-      if (command === 'cancel' || ['start', 'menu'].includes(command) || action === 'menu') {
+      if (action === 'd' && value === 'cancel') check(arg);
+      if (['start','menu','cancel'].includes(command) || ['menu','catalog'].includes(action) || (action === 'd' && value === 'cancel')) {
+        const removeKeyboard = draft?.stage === 'phone';
         draft = null; changed = true;
-        messages = [view.clearKeyboard(command === 'cancel' ? 'Незавершённый диалог отменён. Созданные запросы сохранены.' : 'Здесь можно создать запрос и посмотреть свои запросы.'), view.menu()];
+        const catalog = await view.catalog(tx, action === 'catalog' ? view.pageNumber(arg) : 0);
+        messages = removeKeyboard ? [view.clearKeyboard('Диалог отменён.'), catalog] : catalog;
       } else if (command === 'help' || action === 'help') {
-        messages = view.inline('Выберите вид работ, введите имя, один или несколько контактов и при желании комментарий, затем проверьте запрос и нажмите «💾 Сохранить».\n/cancel отменяет только незавершённый диалог.\nМои запросы показывает уже сохранённые запросы.', [[view.button('Главное меню', 'menu')]]);
+        messages = view.inline('Выберите вид работ и введите имя. Для связи используем ваш ник в Telegram или попросим телефон или email. Отправьте комментарий или нажмите «Пропустить», чтобы создать запрос. /cancel отменяет диалог.', [[view.button('Создать запрос', 'catalog:0')]]);
       } else if (action === 'save') {
-        // A committed request survives draft expiry, restart, lost replies and
-        // subsequent draft creation. Never reveal a foreign submission key.
         const existing = await previousRequest(tx, arg, ctx.user.id);
         if (existing) messages = view.success(await ownRequest(tx, existing.id, ctx.user.id));
         else {
-          check(value, ['preview']);
+          check(value, ['comment','retry']);
           if (draft.submissionKey !== arg) throw new UserError(expired);
-          const result = await createRequest(tx, ctx.user, draft, this.settings);
-          if (result.limited) {
-            messages = view.inline(`Сейчас действует ограничение на новые запросы. Повторите не раньше ${view.dateText(new Date(result.retryAt.getTime() + 1000))}. При новых запросах других клиентов время может измениться.`, [
-              [view.button('💾 Сохранить', data)], view.cancelRow(draft)
-            ]);
-          } else {
-            messages = view.success(await ownRequest(tx, result.request.id, ctx.user.id)); draft = null; changed = true;
-          }
+          messages = await submit();
         }
-      } else if (action === 'catalog') {
-        draft = null; changed = true;
-        const { rows: services } = await tx.query('SELECT id,title FROM services WHERE active ORDER BY sort_order,id LIMIT 2');
-        if (services.length === 1) {
-          messages = [view.clearKeyboard(`Вид работ: ${services[0].title.slice(0, 200)}`), startDraft(services[0])];
+      } else if (['service','pick'].includes(action) && validId(arg)) {
+        const { rows: [service] } = await tx.query('SELECT id,title,description FROM services WHERE id=$1 AND active', [arg]);
+        if (!service) throw new UserError('Вид работ больше недоступен. Выберите другой.');
+        if (action === 'service' && service.description.trim()) {
+          draft = null; changed = true;
+          messages = view.serviceView(service);
         } else {
-          messages = [view.clearKeyboard('Каталог видов работ'), await view.catalog(tx, view.pageNumber(arg))];
+          draft = { serviceId: service.id, submissionKey: randomUUID(), contacts: {}, comment: null, stage: 'name' };
+          change(); messages = view.namePrompt(draft);
         }
-      } else if (action === 'service' && validId(arg)) {
-        messages = await view.serviceView(tx, arg);
-      } else if (action === 'pick' && validId(arg)) {
-        const { rows: [service] } = await tx.query('SELECT id,title FROM services WHERE id=$1 AND active', [arg]);
-        if (!service) throw new UserError('Вид работ больше недоступен. Обновите каталог.');
-        messages = startDraft(service);
       } else if (action === 'requests') {
         messages = await view.requestsView(tx, ctx.user.id, view.pageNumber(arg));
       } else if (action === 'request' && validId(arg)) {
         messages = view.requestCard(await ownRequest(tx, arg, ctx.user.id));
-      } else if (action === 'catalogEdit') {
-        check(arg, ['edit']); messages = await view.catalog(tx, view.pageNumber(value), draft);
-      } else if (action === 'serviceEdit' && validId(value)) {
-        check(arg, ['edit']); messages = await view.serviceView(tx, value, draft);
-      } else if (action === 'pickEdit' && validId(value)) {
-        check(arg, ['edit']);
-        const { rows: [service] } = await tx.query('SELECT id,title FROM services WHERE id=$1 AND active', [value]);
-        if (!service) throw new UserError('Вид работ больше недоступен. Обновите каталог.');
-        draft.serviceId = service.id; draft.title = service.title; messages = showPreview();
-      } else if (action === 'd') {
-        check(arg);
-        if (value === 'cancel') {
-          draft = null; changed = true; messages = [view.clearKeyboard('Диалог отменён. Запрос не создан.'), view.menu()];
-        } else if (value === 'edit' && draft.stage === 'preview') {
-          draft.stage = 'edit'; change(); messages = view.editMenu(draft);
-        } else if (value === 'name' && draft.stage === 'edit') {
-          draft.stage = 'name'; change(); messages = view.namePrompt(draft);
-        } else if (value === 'contact' && draft.stage === 'edit') {
-          draft.stage = 'contact'; change(); messages = view.contactPrompt(draft);
-        } else if (value === 'comment' && draft.stage === 'edit') {
-          draft.stage = 'comment'; change(); messages = view.commentPrompt(draft);
-        } else if (value === 'service' && draft.stage === 'edit') {
-          messages = await view.catalog(tx, 0, draft);
-        } else if (value === 'preview' && draft.stage === 'edit') messages = showPreview();
-        else throw new UserError(expired);
-      } else if (action === 'c') {
+      } else if (action === 'c' && ['phone','email'].includes(value)) {
         check(arg, ['contact']);
-        if (value === 'username') {
-          draft.contacts.username = contact('username', ctx.user.username).value; change(); messages = view.contactPrompt(draft);
-        } else if (value === 'done') {
-          validatedContacts(draft.contacts);
-          draft.stage = 'comment'; change(); messages = view.commentPrompt(draft);
-        } else if (['phone', 'email'].includes(value)) {
-          draft.stage = value; change();
-          messages = value === 'phone' ? { text: 'Введите телефон или отправьте свой контакт. /cancel — отмена.',
+        draft.stage = value; change();
+        messages = value === 'phone' ? { text: 'Введите телефон или отправьте свой контакт. /cancel — отмена.',
             reply_markup: { keyboard: [[{ text: 'Отправить мой телефон', request_contact: true }]], resize_keyboard: true, one_time_keyboard: true } } :
             view.inline('Введите email.', [view.cancelRow(draft)]);
-        } else throw new UserError(expired);
-      } else if (action === 'remove') {
-        check(arg, ['contact']);
-        if (!Object.hasOwn(draft.contacts, value)) throw new UserError(expired);
-        delete draft.contacts[value]; change(); messages = view.contactPrompt(draft);
-      } else if (action === 'comment') {
-        check(arg, ['comment']);
-        if (value === 'skip') draft.comment = null;
-        else if (value !== 'keep') throw new UserError(expired);
-        messages = showPreview();
       } else if (ctx.message && draft) {
         if (draft.stage === 'name') {
           draft.name = clientName(text);
-          if (draft.submissionKey) messages = showPreview();
+          if (username) { draft.contacts.username = username; messages = askComment(); }
           else { draft.stage = 'contact'; change(); messages = view.contactPrompt(draft); }
         } else if (['phone', 'email'].includes(draft.stage)) {
           const entered = ctx.message.contact ? (draft.stage === 'phone' ? ownContact(ctx.message, ctx.user) : contact('email', '')) : contact(draft.stage, text);
           draft.contacts[entered.type] = entered.value;
-          draft.stage = 'contact'; change();
-          messages = [view.clearKeyboard('Контакт сохранён в черновике.'), view.contactPrompt(draft)];
+          const next = draft.resumeSubmit ? await submit() : askComment();
+          messages = entered.type === 'phone' ? [view.clearKeyboard('Телефон указан.'), next] : next;
         } else if (draft.stage === 'comment') {
           if (typeof text !== 'string') throw new UserError('Отправьте комментарий текстом или нажмите «Пропустить».');
-          draft.comment = clientComment(text); messages = showPreview();
+          draft.comment = clientComment(text); messages = await submit();
         } else throw new UserError('Используйте кнопки текущего шага или /cancel.');
       } else throw new UserError(expired);
     } catch (error) {
       if (!(error instanceof UserError)) throw error;
       // Validation errors must not commit partially modified in-memory state.
       changed = false;
-      messages = view.inline(error.message, [[view.button('Главное меню', 'menu')]]);
+      messages = view.inline(error.message, [[view.button('Создать запрос', 'catalog:0')]]);
     }
     const list = Array.isArray(messages) ? messages : [messages];
     for (let i = 0; i < list.length; i++) await enqueueReply(tx, this.botId, ctx.chat.id, `${row.update_id}:${i}`, list[i]);
